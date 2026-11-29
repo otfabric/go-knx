@@ -401,10 +401,22 @@ func TestChannelsExhausted(t *testing.T) {
 		r, _ := fakeknx.Expect[*knxnetip.ConnectResponse](p, wait)
 		return r
 	}
+	var last uint8
 	for i := range 255 {
-		if r := connect(i, knxnetip.TunnelCRI(knxnetip.TunnelLinkLayer)); r.Status != knxnetip.StatusNoError {
+		r := connect(i, knxnetip.TunnelCRI(knxnetip.TunnelLinkLayer))
+		if r.Status != knxnetip.StatusNoError {
 			t.Fatalf("tunnel %d: %s", i, r.Status)
 		}
+		last = r.Channel
+	}
+	// The server replies to a CONNECT_REQUEST before it starts the sender
+	// goroutine of the new connection, so the last sender may not run yet.
+	// The read loop handles one datagram at a time: once it answers this
+	// CONNECTIONSTATE_REQUEST, the last connect has started its sender, and
+	// the goroutines recorded below include all 255.
+	p.Send(addrOf(s), &knxnetip.ConnectionStateRequest{Channel: last, Control: p.HPAI()})
+	if r, _ := fakeknx.Expect[*knxnetip.ConnectionStateResponse](p, wait); r.Status != knxnetip.StatusNoError {
+		t.Fatalf("connection state of channel %d: %s", last, r.Status)
 	}
 	before := s.Connections()
 	running := leak.Running()
