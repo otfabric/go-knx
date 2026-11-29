@@ -5,6 +5,7 @@ package client_test
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -406,6 +407,36 @@ func TestOnTelegram(t *testing.T) {
 	defer mu.Unlock()
 	if n != 2 { // the telegram and the first marker
 		t.Fatalf("hook called %d times", n)
+	}
+}
+
+// TestOnTelegramGoexit: a callback that calls runtime.Goexit or panics is
+// logged, and the reader goes on: the client stays open and delivers the
+// next telegram.
+func TestOnTelegramGoexit(t *testing.T) {
+	leak.Check(t)
+	c, l := newClient(t)
+	var once sync.Once
+	c.OnTelegram(func(client.Telegram) { once.Do(runtime.Goexit) })
+	c.OnTelegram(func(client.Telegram) { panic("callback") })
+	sub := c.Subscribe(4)
+	for v := range byte(2) {
+		l.in <- wr(t, g1, apdu.GroupValue{Data: []byte{v}, Small: true})
+		select {
+		case tg := <-sub.C():
+			if tg.Value.Data[0] != v {
+				t.Fatalf("telegram %v", tg)
+			}
+		case <-c.Done():
+			t.Fatalf("the client stopped reading after telegram %d: %v", v, c.Err())
+		case <-time.After(wait):
+			t.Fatalf("telegram %d not delivered", v)
+		}
+	}
+	select {
+	case <-c.Done():
+		t.Fatal("the client stopped reading")
+	default:
 	}
 }
 

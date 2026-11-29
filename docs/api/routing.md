@@ -189,7 +189,7 @@ WithMaxBusyPause bounds the pause after a ROUTING\_BUSY, the frame's wait time a
 func WithMetrics(m knx.Metrics) Option
 ```
 
-WithMetrics sets the metrics callbacks.
+WithMetrics sets the metrics callbacks. A method that panics is recovered and logged at error level; the connection goes on as if it had returned.
 
 #### func WithQueueSize
 

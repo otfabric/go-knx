@@ -10,7 +10,7 @@ Every error matches one of the sentinels of the root package with
 | `knx.ErrUnsupported` | A service, protocol version, datapoint type or feature not implemented | decoders, `dpt.Lookup`, `apdu.ParseGroupValue` |
 | `knx.ErrInvalidOption` | An option or argument a function cannot be called with | constructors, `dpt.ParseID` |
 | `knx.ErrInvalidValue` | A value outside its type's range, data of the wrong size, a frame that would not encode to a valid one | `dpt.Type.Encode/Decode`, encoders |
-| `knx.ErrClosed` | The connection, client, device or server was closed | after `Close`, and for a call that waits when `Close` comes: `tunnel.Conn` (`Send`, `Receive`, `FeatureGet`, `FeatureSet`), `routing.Conn` (`Send`, `Receive`), `client.Client`, the requests of a `client.Device` (after its own `Close` or the client's), `server.Server` (`Start`, `Send`, `GroupWrite`, `Transmit`) |
+| `knx.ErrClosed` | The connection, client, device or server was closed | after `Close`, and for a call that waits when `Close` comes: `tunnel.Conn` (`Send`, `Receive`, `FeatureGet`, `FeatureSet`), `routing.Conn` (`Send`, `Receive`), `client.Client`, the requests of a `client.Device` (after its own `Close` or the client's), `server.Server` (`Start`, `Send`, `GroupWrite`, `Transmit`; `CloseConnection` of a connection that is not open) |
 | `knx.ErrTimeout` | No answer in time: CONNECT_RESPONSE, DESCRIPTION_RESPONSE, group read; a deadline that passed in `tunnel.Dial`, `tunnel.Conn.Send`, `Receive`, `FeatureGet`, `FeatureSet`, `routing.Listen`, `routing.Conn.Send`, `Receive`, `discovery.Search`, `Describe`, `client.GroupRead`, a `client.Device` request or `devmgmt` (with `context.DeadlineExceeded`) | tunnel, routing, discovery, client, devmgmt |
 | `knx.ErrConnectionLost` | The tunnel is gone: no ACK twice (for a tunnelling or a feature request), no ACK within the request timeout for a request whose caller had left, heartbeat failed, server disconnected; over TCP, a write the server does not take within the request timeout | tunnel |
 | `knx.ErrRejected` | The peer refused with a KNXnet/IP status code | tunnel (CONNECT_RESPONSE, TUNNELLING_ACK) |
@@ -45,3 +45,19 @@ a refusal and match `ErrRejected`:
 
 `dpt.ErrFloat16Invalid` is DPT 9's "invalid
 data" value 0x7FFF.
+
+## Refusals of the server's decision points
+
+No call returns these: they are the `Err` of a `server.Event` that
+reports a refusal (`EventConnectRefused`, `EventTelegramRefused`), so that
+an audit record can say why ([SECURITY.md](SECURITY.md#decision-points)).
+
+| Sentinel | Meaning | Matches |
+|---|---|---|
+| `server.ErrDecisionEnded` | A `ConnectAuthorizer` or `TelegramAuthorizer` allowed after an event that ends the decision: the server closed, or the connection, TCP connection or secure session of the request ended while it ran | `knx.ErrClosed` |
+| `server.ErrDecisionFailed` | The decision panicked or called `runtime.Goexit`; the wrapping error names which | — |
+| `server.ErrForeignSource` | A secure tunnel's telegram whose source is not the tunnel's individual address | — |
+
+Any other `Err` of a refusal is the error the application's decision
+returned. `server.Server.CloseConnection` of a connection that is not
+open returns an error matching `knx.ErrClosed`.

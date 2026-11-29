@@ -5,6 +5,52 @@ it computes the version, tags it and publishes this file's section of
 that version as the release notes. Add the section, headed exactly
 `## vX.Y.Z` and closed by a line `---`, before running it.
 
+## v0.17.0
+
+**Date:** 2026-11-29
+**Previous release:** v0.16.0
+
+## Summary
+
+The server gets decision points and typed security events, and an application callback can no longer stop the library by ending its goroutine. `server.WithConnectAuthorizer` decides each CONNECT_REQUEST and `server.WithTelegramAuthorizer` each telegram that a client or the routing multicast hands the server, before it has any effect; both are supplemental to the checks the server already makes, and a decision that fails, panics, ends its goroutine or allows after its connection or the server ended refuses. `server.WithEvents` reports connects, refusals, disconnects with their reason, authentication results and the end of secure sessions, keyed by a connection ID that is never reused. A callback that called `runtime.Goexit` (a `Subscribe` or `OnTelegram` callback calling `t.FailNow`, for example) ended the server's UDP read loop or the client's reader; callbacks now run on a goroutine of their own and the library goes on, and a `knx.Metrics` that panics is recovered and logged. The engineering policy pin moves to 1.7 (SEC-R02, OBS-R02).
+
+## Changes
+
+### Added
+
+- `server.WithConnectAuthorizer(ConnectAuthorizer)`: decides a tunnelling, busmonitor or device management CONNECT_REQUEST after the server's own checks and before it assigns a channel. The `ConnectRequest` carries the kind, the remote address and port, TCP or UDP, and for a secure session the authenticated user and the session ID; the individual address a tunnel will get. A refusal answers with E_AUTHORISATION_ERROR, or the status of a `*knxnetip.StatusError` the decision returns.
+- `server.WithTelegramAuthorizer(TelegramAuthorizer)`: decides each L_Data.req of a tunnel and each routing indication before the server distributes it, acts on it as a device or confirms it. The `TelegramRequest` carries the origin, the connection ID and channel, the remote address, the secure user and a copy of the frame. A refused tunnel telegram gets a negative L_Data.con; a refused routing indication is discarded.
+- `server.WithEvents(func(Event))`: `EventConnected`, `EventConnectRefused`, `EventDisconnected` (with a `Reason`), `EventAuthenticated`, `EventAuthenticationFailed`, `EventSessionRefused`, `EventSessionEnded`, `EventTCPRefused`, `EventTelegramAllowed` and `EventTelegramRefused`, each with the connection ID, channel, kind, session, remote address and the error or status of a refusal. Events are reported synchronously, with no lock held, in the order the goroutine that established them did.
+- `server.Server.CloseConnection(id)`: ends one connection, as the server ends it at a heartbeat timeout; it returns an error matching `knx.ErrClosed` when no such connection is open.
+- `server.Connection.ID` (unique for the server's life, never reused) and `server.Connection.Kind`; the types `ConnectionKind`, `ConnectRequest`, `TelegramRequest`, `Event`, `EventKind`, `Reason`, and the sentinels `ErrDecisionEnded` (matches `knx.ErrClosed`), `ErrDecisionFailed` and `ErrForeignSource`, which an event's `Err` carries.
+
+### Changed
+
+- Application callbacks (`server.Server.Subscribe`, a device's `OnChange` as the server runs it, `client.Client.OnTelegram`, `tunnel.WithStateHandler`, `server.WithEvents`) run on a goroutine of their own, which the calling goroutine waits for: a panic or `runtime.Goexit` in one is logged and the library goes on as if it had returned. `tunnel.WithStateHandler` was called directly and is now guarded as well.
+- A `knx.Metrics` method that panics is recovered and logged instead of ending the process. The arguments of the per-frame metrics (`OnFrameReceived`, `OnFrameSent`) are built only when metrics are configured: a tunnelled telegram with nothing configured allocates 8 times instead of 9.
+- A CONNECT_REQUEST from the endpoints of an open connection, which the server answers by replacing it, now reports the old connection's `OnDisconnect` (with an error) and the new connection's `OnConnect`; before, neither was called.
+- An eviction of the oldest secure session over UDP is counted and logged after the server's lock is released.
+- The engineering policy pin is 1.7 (`.otfabric/policy.yaml`, docs workflow v1.7.0).
+- KNX master data pin: version 330 (was 327; schema 23); no subtype is added, removed or changed (#52).
+
+### Fixed
+
+- A `Subscribe` or device callback that called `runtime.Goexit` ended the server's UDP read loop: the server stopped answering every UDP client while its connections stayed open. A client's `OnTelegram` callback that did so ended the client's reader, and `Done` closed with a nil `Err`. Both now go on.
+- `knx.Metrics` documentation: `OnDisconnect` with a nil error also reports a client's DISCONNECT_REQUEST, not only an application's close; `OnDropped` counts outbound frames too. `knx.FieldLogger`, `knx.ContextLogger` and `knx.NewSlogLogger` no longer claim the library logs through the structured methods: it uses the printf methods only.
+- `TestChannelsExhausted` could report the last connection's sender as a leaked goroutine; the Extended fuzz job runs on Go 1.27 (#51).
+
+### Documentation
+
+- SECURITY.md "Decision points": the classes of operation, each decision point's goroutine, holdings, context, ending events, input, grant and behaviour at `Close`, the identity each field gives, and the classes without a decision point. LIMITATIONS.md "Decision points" lists what is not decided (the TCP accept, search and description, requests within a granted connection, `mgmt.Responder`, the client side) and what is not reported. OBSERVABILITY.md "Events" and a rewritten "Application callbacks"; ERRORS.md "Refusals of the server's decision points"; API.md, ARCHITECTURE.md, TESTING.md and docs/IMPLEMENTATION-STATUS.md (the refusal statuses as deviations); docs/api regenerated.
+
+### Tests
+
+- server `decision_test.go`: refusal of connects of each kind and over TCP and UDP, the decision's input, a decision that errs, panics or calls `runtime.Goexit` refuses, a late allow after `Close` or after the connection ended refuses, a refuse-all sweep over eight kinds of telegram (group write, read and response, property write and read, device descriptor read, T_Connect, broadcast) with none reaching the bus or another client, a blocking decision holds only its own connection, routing indications, the secure-session events, `CloseConnection`, a reconnection reported, and callbacks that end their goroutine. `ExampleWithTelegramAuthorizer`.
+- server `TestRequestAllocationBudgetUnset`: at most 8 allocations per tunnelled telegram with nothing configured (`testing.AllocsPerRun`, go1.27.4 darwin/arm64); `TestRequestAllocationsConfigured` checks that the measurement sees a decision point.
+- internal/guard `TestRunGoexit`, `TestMetrics`; client `TestOnTelegramGoexit`; tunnel `TestStateHandlerFailures`.
+
+---
+
 ## v0.16.0
 
 **Date:** 2026-11-19

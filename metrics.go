@@ -11,17 +11,27 @@ import "net"
 // The methods are called synchronously on the protocol path, possibly from
 // several goroutines at once; implementations must be safe for concurrent
 // use and must not block (increment a counter, send on a buffered
-// channel).
+// channel). A method that panics is recovered and logged at error level,
+// and the library goes on as if it had returned; a method must not call
+// runtime.Goexit, which ends the goroutine of the library it runs on.
+//
+// With no Metrics configured (nil or NopMetrics), the library does not
+// build the arguments of the per-frame methods.
 //
 // Embed [NopMetrics] to implement only the callbacks you need and to stay
 // compatible when methods are added.
 type Metrics interface {
 	// OnConnect is called when a tunnelling connection was established
-	// (client) or accepted (server) on channel.
+	// (client) or accepted (server) on channel. A server calls it for
+	// busmonitor and device management connections too, after its
+	// CONNECT_RESPONSE was handed to the transport.
 	OnConnect(remote net.Addr, channel uint8)
 
-	// OnDisconnect is called when a tunnelling connection ended. err is
-	// nil when the application closed it.
+	// OnDisconnect is called when a connection ended. A client gives a
+	// nil err when the application closed it. A server gives a nil err
+	// when the client disconnected (DISCONNECT_REQUEST) or the server's
+	// application ended it (Close, CloseConnection): it does not tell the
+	// two apart, which the server's Event.Reason does.
 	OnDisconnect(remote net.Addr, channel uint8, err error)
 
 	// OnFrameSent is called after a KNXnet/IP frame was written. service is
@@ -39,9 +49,12 @@ type Metrics interface {
 	// its acknowledgement did not arrive in time.
 	OnRetransmit(remote net.Addr, channel uint8)
 
-	// OnDropped is called when an inbound telegram is dropped: a full
-	// queue, a duplicate, a sequence number out of order, a routing rate
-	// limit. reason is a short constant string.
+	// OnDropped is called when a frame or telegram is dropped: inbound (a
+	// duplicate, a sequence number out of order, a frame that fails
+	// authentication), and on a server also outbound (a full send queue
+	// of a connection, a full routing queue) and a secure session or TCP
+	// connection replaced before it authenticated. reason is a short
+	// constant string; OBSERVABILITY.md lists them.
 	OnDropped(remote net.Addr, reason string)
 }
 

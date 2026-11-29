@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -219,6 +220,28 @@ func receive(t *testing.T, c *tunnel.Conn) cemi.Frame {
 		t.Fatal(err)
 	}
 	return f
+}
+
+// TestStateHandlerFailures: a state handler that calls runtime.Goexit or
+// panics is logged and the Conn goes on: Dial returns it connected, and
+// Close closes it.
+func TestStateHandlerFailures(t *testing.T) {
+	leak.Check(t)
+	f := dial(t, tunnel.WithStateHandler(func(s knx.State, _ error) {
+		if s == knx.StateConnected {
+			runtime.Goexit()
+		}
+		panic("state handler")
+	}))
+	if f.c.State() != knx.StateConnected {
+		t.Fatalf("state %s", f.c.State())
+	}
+	if err := f.c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if f.c.State() != knx.StateClosed || f.c.Err() != nil {
+		t.Fatalf("after Close: state %s, err %v", f.c.State(), f.c.Err())
+	}
 }
 
 func TestDial(t *testing.T) {

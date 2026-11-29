@@ -48,11 +48,11 @@ func (s stdLogger) Infof(f string, a ...any)  { s.l.Printf("INFO  "+f, a...) }
 func (s stdLogger) Warnf(f string, a ...any)  { s.l.Printf("WARN  "+f, a...) }
 func (s stdLogger) Errorf(f string, a ...any) { s.l.Printf("ERROR "+f, a...) }
 
-// FieldLogger extends [Logger] with structured key-value logging. When the
-// Logger given to a client or server also implements FieldLogger, the library
-// logs through it: every entry is a constant message plus fields such as
-// "component", "remote", "session", "connection" and "error", instead of one
-// formatted string. [NewSlogLogger] returns such a logger.
+// FieldLogger extends [Logger] with structured key-value logging, for the
+// application's own entries. The library logs through the printf methods
+// of [Logger] only, whatever else the Logger given to it implements: it
+// makes no type assertion for FieldLogger, and its entries are formatted
+// strings. [NewSlogLogger] returns a logger that implements it.
 //
 // keysAndValues alternate string keys and values, as in log/slog.
 type FieldLogger interface {
@@ -68,9 +68,9 @@ type FieldLogger interface {
 }
 
 // ContextLogger extends [Logger] with context-aware structured logging, so
-// that a handler can pick trace and span identifiers out of the context.
-// When the Logger also implements ContextLogger, entries that belong to a
-// request are logged with the context the request was called with.
+// that a handler can pick trace and span identifiers out of the context,
+// for the application's own entries. The library does not use it: its
+// entries carry no context.
 type ContextLogger interface {
 	Logger
 
@@ -80,10 +80,11 @@ type ContextLogger interface {
 	ErrorContext(ctx context.Context, msg string, keysAndValues ...any)
 }
 
-// NewSlogLogger wraps a slog.Handler. The result implements [FieldLogger] and
-// [ContextLogger], so the library logs structured fields through it; messages
-// are only built when the handler is enabled for their level. A nil handler
-// returns a no-op logger.
+// NewSlogLogger wraps a slog.Handler. The library's entries reach the
+// handler as formatted messages at their level, built only when the
+// handler is enabled for that level. The result also implements
+// [FieldLogger] and [ContextLogger] for the application's own entries. A
+// nil handler returns a no-op logger.
 func NewSlogLogger(h slog.Handler) Logger {
 	if h == nil {
 		return nopLogger{}

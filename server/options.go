@@ -66,6 +66,9 @@ type options struct {
 	progMode         bool
 	ttl              int
 	toolKey          *datasecure.Key
+	connectAuth      ConnectAuthorizer
+	telegramAuth     TelegramAuthorizer
+	events           func(Event)
 }
 
 func defaultOptions() options {
@@ -397,7 +400,9 @@ func WithLogger(l knx.Logger) Option {
 	}
 }
 
-// WithMetrics sets the metrics callbacks.
+// WithMetrics sets the metrics callbacks. A method that panics is
+// recovered and logged at error level; the server goes on as if it had
+// returned.
 func WithMetrics(m knx.Metrics) Option {
 	return func(o *options) error {
 		if m != nil {

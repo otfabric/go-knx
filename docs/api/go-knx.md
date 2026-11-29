@@ -105,7 +105,7 @@ type ContextLogger interface {
 }
 ```
 
-ContextLogger extends [Logger](#type-logger) with context-aware structured logging, so that a handler can pick trace and span identifiers out of the context. When the Logger also implements ContextLogger, entries that belong to a request are logged with the context the request was called with.
+ContextLogger extends [Logger](#type-logger) with context-aware structured logging, so that a handler can pick trace and span identifiers out of the context, for the application's own entries. The library does not use it: its entries carry no context.
 
 ### type FieldLogger
 
@@ -123,7 +123,7 @@ type FieldLogger interface {
 }
 ```
 
-FieldLogger extends [Logger](#type-logger) with structured key-value logging. When the Logger given to a client or server also implements FieldLogger, the library logs through it: every entry is a constant message plus fields such as "component", "remote", "session", "connection" and "error", instead of one formatted string. [NewSlogLogger](#func-newsloglogger) returns such a logger.
+FieldLogger extends [Logger](#type-logger) with structured key-value logging, for the application's own entries. The library logs through the printf methods of [Logger](#type-logger) only, whatever else the Logger given to it implements: it makes no type assertion for FieldLogger, and its entries are formatted strings. [NewSlogLogger](#func-newsloglogger) returns a logger that implements it.
 
 keysAndValues alternate string keys and values, as in log/slog.
 
@@ -395,7 +395,7 @@ Logging is silent by default. Methods are invoked synchronously on the protocol 
 func NewSlogLogger(h slog.Handler) Logger
 ```
 
-NewSlogLogger wraps a slog.Handler. The result implements [FieldLogger](#type-fieldlogger) and [ContextLogger](#type-contextlogger), so the library logs structured fields through it; messages are only built when the handler is enabled for their level. A nil handler returns a no-op logger.
+NewSlogLogger wraps a slog.Handler. The library's entries reach the handler as formatted messages at their level, built only when the handler is enabled for that level. The result also implements [FieldLogger](#type-fieldlogger) and [ContextLogger](#type-contextlogger) for the application's own entries. A nil handler returns a no-op logger.
 
 #### func NewStdLogger
 
@@ -418,11 +418,16 @@ NopLogger returns a Logger that discards everything.
 ```go
 type Metrics interface {
 	// OnConnect is called when a tunnelling connection was established
-	// (client) or accepted (server) on channel.
+	// (client) or accepted (server) on channel. A server calls it for
+	// busmonitor and device management connections too, after its
+	// CONNECT_RESPONSE was handed to the transport.
 	OnConnect(remote net.Addr, channel uint8)
 
-	// OnDisconnect is called when a tunnelling connection ended. err is
-	// nil when the application closed it.
+	// OnDisconnect is called when a connection ended. A client gives a
+	// nil err when the application closed it. A server gives a nil err
+	// when the client disconnected (DISCONNECT_REQUEST) or the server's
+	// application ended it (Close, CloseConnection): it does not tell the
+	// two apart, which the server's Event.Reason does.
 	OnDisconnect(remote net.Addr, channel uint8, err error)
 
 	// OnFrameSent is called after a KNXnet/IP frame was written. service is
@@ -440,16 +445,21 @@ type Metrics interface {
 	// its acknowledgement did not arrive in time.
 	OnRetransmit(remote net.Addr, channel uint8)
 
-	// OnDropped is called when an inbound telegram is dropped: a full
-	// queue, a duplicate, a sequence number out of order, a routing rate
-	// limit. reason is a short constant string.
+	// OnDropped is called when a frame or telegram is dropped: inbound (a
+	// duplicate, a sequence number out of order, a frame that fails
+	// authentication), and on a server also outbound (a full send queue
+	// of a connection, a full routing queue) and a secure session or TCP
+	// connection replaced before it authenticated. reason is a short
+	// constant string; OBSERVABILITY.md lists them.
 	OnDropped(remote net.Addr, reason string)
 }
 ```
 
 Metrics is an optional callback interface for observing connections and traffic of a tunnel, a routing link, a client or a server. A nil Metrics disables collection.
 
-The methods are called synchronously on the protocol path, possibly from several goroutines at once; implementations must be safe for concurrent use and must not block (increment a counter, send on a buffered channel).
+The methods are called synchronously on the protocol path, possibly from several goroutines at once; implementations must be safe for concurrent use and must not block (increment a counter, send on a buffered channel). A method that panics is recovered and logged at error level, and the library goes on as if it had returned; a method must not call runtime.Goexit, which ends the goroutine of the library it runs on.
+
+With no Metrics configured (nil or NopMetrics), the library does not build the arguments of the per-frame methods.
 
 Embed [NopMetrics](#type-nopmetrics) to implement only the callbacks you need and to stay compatible when methods are added.
 

@@ -15,7 +15,8 @@
 | Interoperability | `interop/` (build tag `interop`); knx-interop's matrix with `interop/node` | `make interop`, `make interop-matrix` |
 | Benchmarks | `bench_test.go` files, server benchmarks | `make bench` |
 | Lifecycle contracts | `lifecycle_test.go` in tunnel, routing, client and server ([matrix](#lifecycle-contract-matrix)) | `make test` |
-| Allocation budgets | `knxnetip/budget_test.go`, `keyring/budget_test.go` ([below](#allocation-budgets)) | `make test` |
+| Allocation budgets | `knxnetip/budget_test.go`, `keyring/budget_test.go`, `server/alloc_internal_test.go` ([below](#allocation-budgets)) | `make test` |
+| Decision points and events of the server | `server/decision_test.go`: refusal of a connect and of each kind of telegram (a refuse-all sweep over group, property, descriptor, connection-oriented and broadcast telegrams), the decision's input, a decision that fails (error, panic, `runtime.Goexit`) or answers after `Close` or after its connection ended refuses, a blocking decision holds only its own connection, routing, the secure-session events, `CloseConnection`, a reconnection reported as a disconnect and a connect; callbacks that panic or end their goroutine (`internal/guard`, client `TestOnTelegramGoexit`, tunnel `TestStateHandlerFailures`) | `make test` |
 
 ## Coverage
 
@@ -101,7 +102,10 @@ with a total length of 1025, 32767, 32768 and 65535 octets (refused after
 the header, within 1 KiB), `knxnetip.Parse` of the longest frame,
 `knxnetip.ParseDIBs` of as many blocks as a frame holds, and
 `keyring.Parse` one step over each of its limits (size, depth, elements)
-and far over them. The limits and their tests are listed in
+and far over them. `server/alloc_internal_test.go` pins the allocations
+of one tunnelled telegram with nothing configured (`testing.AllocsPerRun`):
+8 on go1.27.4 darwin/arm64, so a metric, an observation or a decision
+point that is not set adds nothing (v0.16.0 took 9). The limits and their tests are listed in
 [SECURITY.md](SECURITY.md#resource-limits).
 
 ## Helpers

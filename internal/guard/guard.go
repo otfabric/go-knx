@@ -2,25 +2,36 @@
 
 // Package guard is how the library calls code of the application on its
 // own goroutines: a telegram callback of a client, a tap of a server, the
-// change handler of a virtual device. A call that does not return
-// normally is stopped where the library makes it and turned into a
-// Failure, which the caller logs with Report once it holds no lock, so
-// that the goroutine, and with it the reader or the server, goes on as if
-// the call had returned.
+// change handler of a virtual device, a decision or an event hook of a
+// server. A call that does not return normally, because it panicked or
+// called runtime.Goexit, is stopped where the library makes it and turned
+// into a Failure, which the caller logs with Report once it holds no
+// lock, so that the goroutine, and with it the reader or the server, goes
+// on as if the call had returned.
+//
+// Metrics wraps a knx.Metrics so that a panic in one of its methods is
+// recovered and logged in the same way.
 package guard
 
 import (
+	"errors"
 	"fmt"
+	"net"
 	"runtime/debug"
 
 	"github.com/otfabric/go-knx"
 )
 
+// ErrGoexit is the Value of a Failure whose call ended its goroutine with
+// runtime.Goexit.
+var ErrGoexit = errors.New("the call ended its goroutine (runtime.Goexit)")
+
 // Failure is a call of application code that did not return normally.
 type Failure struct {
 	// Name says what was called, for example "client.OnTelegram".
 	Name string
-	// Value is the value the call ended with.
+	// Value is the value the call ended with: the value of the panic, or
+	// ErrGoexit.
 	Value any
 	// Stack is the stack of the goroutine where the call ended.
 	Stack []byte
@@ -32,17 +43,31 @@ func (f *Failure) Error() string {
 	return fmt.Sprintf("%s did not return normally: %v", f.Name, f.Value)
 }
 
-// Run calls fn, the application code that name names. It returns nil when
-// fn returns, and the Failure when it does not. Run does not log: the
-// caller gives the Failure to Report once it holds no lock.
-func Run(name string, fn func()) (fail *Failure) {
-	defer func() {
-		if r := recover(); r != nil {
-			fail = &Failure{Name: name, Value: r, Stack: debug.Stack()}
-		}
+// Run calls fn, the application code that name names, and waits for it.
+// It returns nil when fn returns, and the Failure when it does not. fn
+// runs on a goroutine of its own, so that runtime.Goexit in it ends that
+// goroutine only: recover does not see a Goexit, and the goroutine of the
+// caller (a reader, an accept loop) would end with it. Run does not log:
+// the caller gives the Failure to Report once it holds no lock.
+func Run(name string, fn func()) *Failure {
+	done := make(chan *Failure, 1)
+	go func() {
+		returned := false
+		defer func() {
+			if r := recover(); r != nil {
+				done <- &Failure{Name: name, Value: r, Stack: debug.Stack()}
+				return
+			}
+			if !returned {
+				done <- &Failure{Name: name, Value: ErrGoexit, Stack: debug.Stack()}
+				return
+			}
+			done <- nil
+		}()
+		fn()
+		returned = true
 	}()
-	fn()
-	return nil
+	return <-done
 }
 
 // Report logs fail through l at error level, with the value the call
@@ -52,4 +77,79 @@ func Report(l knx.Logger, fail *Failure) {
 		return
 	}
 	l.Errorf("%v\n%s", fail, fail.Stack)
+}
+
+// Metrics returns m with every method guarded: a panic in it is recovered
+// and logged through l at error level (as "knx.Metrics.OnDropped did not
+// return normally: ..."), and the library goes on as if the method had
+// returned. The methods still run on the goroutine of the library that
+// calls them, without a goroutine of their own: a method that calls
+// runtime.Goexit ends that goroutine. Metrics that collect nothing (IsNop)
+// are returned as they are.
+func Metrics(m knx.Metrics, l knx.Logger) knx.Metrics {
+	if _, ok := m.(safeMetrics); ok || IsNop(m) {
+		return m
+	}
+	if l == nil {
+		l = knx.NopLogger()
+	}
+	return safeMetrics{m: m, l: l}
+}
+
+// IsNop reports whether m collects nothing: nil or knx.NopMetrics. The
+// library builds the arguments of the per-frame callbacks only for other
+// values, so that nothing is allocated for them when metrics are unset.
+func IsNop(m knx.Metrics) bool {
+	switch m.(type) {
+	case nil, knx.NopMetrics, *knx.NopMetrics:
+		return true
+	}
+	return false
+}
+
+type safeMetrics struct {
+	m knx.Metrics
+	l knx.Logger
+}
+
+// recovered logs a panic of the method name; every method defers it.
+func (s safeMetrics) recovered(name string) {
+	if r := recover(); r != nil {
+		Report(s.l, &Failure{Name: "knx.Metrics." + name, Value: r, Stack: debug.Stack()})
+	}
+}
+
+func (s safeMetrics) OnConnect(remote net.Addr, channel uint8) {
+	defer s.recovered("OnConnect")
+	s.m.OnConnect(remote, channel)
+}
+
+func (s safeMetrics) OnDisconnect(remote net.Addr, channel uint8, err error) {
+	defer s.recovered("OnDisconnect")
+	s.m.OnDisconnect(remote, channel, err)
+}
+
+func (s safeMetrics) OnFrameSent(remote net.Addr, service uint16, size int) {
+	defer s.recovered("OnFrameSent")
+	s.m.OnFrameSent(remote, service, size)
+}
+
+func (s safeMetrics) OnFrameReceived(remote net.Addr, service uint16, size int) {
+	defer s.recovered("OnFrameReceived")
+	s.m.OnFrameReceived(remote, service, size)
+}
+
+func (s safeMetrics) OnDecodeError(remote net.Addr, err error) {
+	defer s.recovered("OnDecodeError")
+	s.m.OnDecodeError(remote, err)
+}
+
+func (s safeMetrics) OnRetransmit(remote net.Addr, channel uint8) {
+	defer s.recovered("OnRetransmit")
+	s.m.OnRetransmit(remote, channel)
+}
+
+func (s safeMetrics) OnDropped(remote net.Addr, reason string) {
+	defer s.recovered("OnDropped")
+	s.m.OnDropped(remote, reason)
 }

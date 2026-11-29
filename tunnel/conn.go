@@ -36,6 +36,7 @@ import (
 	"github.com/otfabric/go-knx"
 	"github.com/otfabric/go-knx/cemi"
 	"github.com/otfabric/go-knx/internal/backoff"
+	"github.com/otfabric/go-knx/internal/guard"
 	"github.com/otfabric/go-knx/internal/udp"
 	"github.com/otfabric/go-knx/knxnetip"
 )
@@ -132,6 +133,8 @@ func dial(ctx context.Context, addr string, opts ...Option) (*Conn, error) {
 			return nil, err
 		}
 	}
+	o.metrics = guard.Metrics(o.metrics, o.logger)
+	o.mon = !guard.IsNop(o.metrics)
 	server, err := udp.ResolveEndpoint(ctx, addr, knxnetip.Port)
 	if err != nil {
 		return nil, err
@@ -310,8 +313,10 @@ func (c *Conn) setState(s knx.State, err error) {
 	changed := c.state != s
 	c.state = s
 	c.mu.Unlock()
-	if changed && c.o.stateFunc != nil {
-		c.o.stateFunc(s, err)
+	if f := c.o.stateFunc; changed && f != nil {
+		// A handler that does not return normally (a panic,
+		// runtime.Goexit) is logged, and the Conn goes on.
+		guard.Report(c.o.logger, guard.Run("tunnel.WithStateHandler", func() { f(s, err) }))
 	}
 }
 
@@ -332,7 +337,9 @@ func (c *Conn) writeContext(ctx context.Context, to netip.AddrPort, m knxnetip.M
 		}
 		return fmt.Errorf("tunnel: write %s to %s: %w", m.Service(), to, err)
 	}
-	c.o.metrics.OnFrameSent(net.UDPAddrFromAddrPort(to), uint16(m.Service()), len(b))
+	if c.o.mon {
+		c.o.metrics.OnFrameSent(net.UDPAddrFromAddrPort(to), uint16(m.Service()), len(b))
+	}
 	return nil
 }
 
@@ -802,7 +809,12 @@ func (c *Conn) readLoop() {
 			c.o.logger.Warnf("tunnel: read: %v", err)
 			continue
 		}
-		fromAddr := net.UDPAddrFromAddrPort(from)
+		// The address is built for configured metrics only: unset, a
+		// frame allocates nothing for them.
+		var fromAddr *net.UDPAddr
+		if c.o.mon {
+			fromAddr = net.UDPAddrFromAddrPort(from)
+		}
 		m, err := knxnetip.Parse(buf[:n])
 		if err != nil {
 			c.o.metrics.OnDecodeError(fromAddr, err)
@@ -957,7 +969,10 @@ func (c *Conn) onRequest(from netip.AddrPort, m *knxnetip.TunnellingRequest) {
 		ack = true
 	}
 	c.mu.Unlock()
-	fromAddr := net.UDPAddrFromAddrPort(from)
+	var fromAddr *net.UDPAddr
+	if c.o.mon {
+		fromAddr = net.UDPAddrFromAddrPort(from)
+	}
 	if !ack {
 		c.o.metrics.OnDropped(fromAddr, "sequence")
 		c.o.logger.Debugf("tunnel: drop request channel %d sequence %d (expected %d)", m.Channel, m.Seq, expected)

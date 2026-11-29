@@ -3,6 +3,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/netip"
@@ -25,6 +26,14 @@ type tcpConn struct {
 
 	accepted time.Time // start of the authentication deadline
 	release  func()    // frees the connection's slot; runs once
+
+	// ctx is cancelled when the connection closes: the context of the
+	// decisions about its connection requests.
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	causeMu sync.Mutex
+	cause   error // why the server closed it, for EventSessionEnded
 
 	// ss is the KNX IP Secure session, when the client opened one: its
 	// frames are wrapped from SESSION_REQUEST on.
@@ -60,13 +69,41 @@ func (t *tcpConn) write(m knxnetip.Message) {
 	t.wmu.Unlock()
 	if err != nil {
 		t.s.o.logger.Debugf("server: write %s to tcp %s: %v", m.Service(), t.remote, err)
-		t.close()
+		t.closeFor(err)
 		return
 	}
-	t.s.o.metrics.OnFrameSent(net.TCPAddrFromAddrPort(t.remote), uint16(m.Service()), len(b))
+	if t.s.mon {
+		t.s.o.metrics.OnFrameSent(net.TCPAddrFromAddrPort(t.remote), uint16(m.Service()), len(b))
+	}
 }
 
-func (t *tcpConn) close() { t.once.Do(func() { _ = t.c.Close() }) }
+func (t *tcpConn) close() {
+	t.once.Do(func() {
+		t.cancel()
+		_ = t.c.Close()
+	})
+}
+
+// closeFor closes the connection and records why, unless a cause was
+// recorded before.
+func (t *tcpConn) closeFor(cause error) {
+	t.causeMu.Lock()
+	if t.cause == nil {
+		t.cause = cause
+	}
+	t.causeMu.Unlock()
+	t.close()
+}
+
+// endCause is why the connection ended: the recorded cause, else err.
+func (t *tcpConn) endCause(err error) error {
+	t.causeMu.Lock()
+	defer t.causeMu.Unlock()
+	if t.cause != nil {
+		return t.cause
+	}
+	return err
+}
 
 // acceptLoop accepts TCP connections with accept, at most maxTCP at a
 // time. On a secure server, when all are taken, a new connection replaces
@@ -91,18 +128,21 @@ func (s *Server) acceptLoop(accept func() (*net.TCPConn, error)) {
 			continue
 		}
 		retry.Reset()
+		ap := c.RemoteAddr().(*net.TCPAddr).AddrPort()
+		remote := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 		if !s.acquireTCP(sem) {
-			s.o.logger.Warnf("server: refuse tcp %s: too many connections", c.RemoteAddr())
 			_ = c.Close()
+			s.o.logger.Warnf("server: refuse tcp %s: too many connections", remote)
+			s.emit(Event{Kind: EventTCPRefused, Remote: remote, TCP: true})
 			continue
 		}
-		ap := c.RemoteAddr().(*net.TCPAddr).AddrPort()
-		t := &tcpConn{s: s, c: c, remote: netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), accepted: time.Now(),
-			release: sync.OnceFunc(func() { <-sem })}
+		cctx, cancel := context.WithCancel(s.ctx)
+		t := &tcpConn{s: s, c: c, remote: remote, accepted: time.Now(),
+			release: sync.OnceFunc(func() { <-sem }), ctx: cctx, cancel: cancel}
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
-			_ = c.Close()
+			t.close()
 			<-sem
 			return
 		}
@@ -138,7 +178,7 @@ func (s *Server) acquireTCP(sem chan struct{}) bool {
 		return false
 	}
 	oldest.release()
-	oldest.close()
+	oldest.closeFor(errReplaced)
 	s.o.metrics.OnDropped(net.TCPAddrFromAddrPort(oldest.remote), "session_replaced")
 	s.o.logger.Debugf("server: tcp %s replaced: not authenticated", oldest.remote)
 	select {
@@ -159,6 +199,7 @@ func (s *Server) maxTCP() int { return len(s.o.tunnels) + 4 }
 // sees the close finds the slot free.
 func (s *Server) serveTCP(t *tcpConn) {
 	defer s.wg.Done()
+	var end error // what ended the reading
 	defer func() {
 		t.release()
 		t.close()
@@ -172,7 +213,11 @@ func (s *Server) serveTCP(t *tcpConn) {
 		}
 		s.mu.Unlock()
 		for _, c := range opened {
-			s.disconnect(c, false, errors.New("the TCP connection closed"))
+			s.disconnect(c, false, ReasonTransportClosed, errors.New("the TCP connection closed"))
+		}
+		if id := t.ss.id(); id != 0 {
+			user, authed := t.ss.secured()
+			s.emit(Event{Kind: EventSessionEnded, Session: id, Remote: t.remote, TCP: true, Secure: authed, User: user, Err: t.endCause(end)})
 		}
 	}()
 	ta := net.TCPAddrFromAddrPort(t.remote)
@@ -194,6 +239,7 @@ func (s *Server) serveTCP(t *tcpConn) {
 		_ = t.c.SetReadDeadline(deadline)
 		b, err := knxnetip.ReadFrame(t.c)
 		if err != nil {
+			end = err
 			return
 		}
 		m, err := knxnetip.Parse(b)
@@ -205,9 +251,12 @@ func (s *Server) serveTCP(t *tcpConn) {
 			s.o.logger.Debugf("server: drop frame from %s: %v", t.remote, err)
 			continue
 		}
-		s.o.metrics.OnFrameReceived(ta, uint16(m.Service()), len(b))
+		if s.mon {
+			s.o.metrics.OnFrameReceived(ta, uint16(m.Service()), len(b))
+		}
 		if s.o.secure != nil {
 			if !s.handleSecure(t, m) {
+				end = errSessionClosed
 				return
 			}
 			continue

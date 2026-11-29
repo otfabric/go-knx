@@ -106,6 +106,54 @@ What go-knx does not do, or does with restrictions. Feature status:
   have its type's layout is kept as `knxnetip.UnknownDIB` when the
   DEVICE_INFO block decodes (as an ABB IP-Router IPR/S sends them).
 
+## Decision points
+
+The server's decision points (`server.WithConnectAuthorizer`,
+`server.WithTelegramAuthorizer`) and what they cover are in
+[SECURITY.md](SECURITY.md#decision-points). These classes of operation
+have none:
+
+- **TCP connections before a CONNECT_REQUEST.** A TCP connection is
+  accepted while a slot is free (tunnelling addresses + 4); on it a
+  client can search and describe, and on a secure server open a secure
+  session. The connections it then opens are decided. There is no
+  decision by address at accept, and the server opens its own sockets: an
+  application cannot supply a listener, a socket or socket options.
+- **Search and description** are answered to whoever asks, as the
+  standard requires (an exemption, not a gap).
+- **Requests inside a granted connection**: CONNECTIONSTATE_REQUEST,
+  DISCONNECT_REQUEST, the tunnelling feature services (reading the
+  interface's features, switching the feature info service), and on a
+  device management connection the property reads, the friendly name
+  write and M_Reset.req (which does nothing). The connection's decision
+  covers them; there is no decision per request.
+- **A decision does not see the server's assignment**: the connect
+  decision runs before the channel and the tunnelling address are taken,
+  so it gets the address the client asked for, not the one it will get.
+  `EventConnected` reports both channel and identifier.
+- **`mgmt.Responder` used on its own**: `Properties.ReadProperty` and
+  `WriteProperty` decide each access with a bool and get neither the
+  source address (claimed, on KNX) nor the service; there is no separate
+  decision before them.
+- **Client side.** A `client.Client` has no table of the operations the
+  application may send (group addresses, services): an application that
+  needs one restricts its own calls. A client with Data Secure sends a
+  group telegram for a tool that authenticated with the client's tool key
+  (group object diagnostics), to any group address the tool names; the
+  tool key is the only check. `tunnel.Conn` and `routing.Conn` execute
+  nothing their peer sends.
+- **Facts not reported as events** (`server.Event`): the drops that
+  `knx.Metrics.OnDropped` counts (sequence, duplicates, frames that fail
+  authentication, plain frames on a secure server) and the frames that do
+  not decode (`OnDecodeError`) carry an address, not a connection
+  identifier. The server reports no stage after an answer was handed to
+  the transport: not that it was written, nor that the peer received it.
+- **runtime.Goexit in a `knx.Metrics` method or a `knx.Logger`** ends the
+  goroutine of the library that called it, a read loop included: their
+  methods run on that goroutine, without the goroutine of their own that
+  the other callbacks get. A panic in a `knx.Metrics` method is recovered;
+  one in a `knx.Logger` is not.
+
 Decisions where public sources leave a choice (rounding ties, timer start,
 NAT endpoints) are listed under "Deviations and decisions" in
 [docs/IMPLEMENTATION-STATUS.md](docs/IMPLEMENTATION-STATUS.md).

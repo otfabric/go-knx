@@ -4,6 +4,7 @@ package server
 
 import (
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -24,6 +25,7 @@ type sessionState struct {
 	serverPub [32]byte
 	user      uint8
 	authed    bool
+	sid       uint16    // the session identifier
 	lastSeen  time.Time // last frame of the authenticated session
 	created   time.Time // SESSION_REQUEST: start of the authentication deadline
 }
@@ -33,6 +35,19 @@ func (st *sessionState) secured() (uint8, bool) {
 	defer st.mu.Unlock()
 	return st.user, st.authed
 }
+
+// id returns the session identifier, 0 before SESSION_REQUEST.
+func (st *sessionState) id() uint16 {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.sid
+}
+
+// Why a secure session ended, for EventSessionEnded.
+var (
+	errReplaced      = fmt.Errorf("%w: replaced by a newer session before it authenticated", knx.ErrConnectionLost)
+	errSessionClosed = errors.New("the secure session was closed by the client, or did not start")
+)
 
 func (st *sessionState) session() *secure.Session {
 	st.mu.Lock()
@@ -81,6 +96,7 @@ func (s *Server) start(st *sessionState, m *knxnetip.SessionRequest) (*knxnetip.
 	s.mu.Unlock()
 	st.mu.Lock()
 	st.sess = secure.NewSession(id, key, s.o.serial)
+	st.sid = id
 	st.clientPub, st.serverPub = m.PublicKey, kp.Public
 	st.lastSeen = time.Now()
 	st.created = st.lastSeen
@@ -159,13 +175,16 @@ func (s *Server) handleSession(st *sessionState, write func(knxnetip.Message), p
 		}
 		st.mu.Unlock()
 		status := knxnetip.SessionAuthSuccess
+		e := Event{Kind: EventAuthenticated, Session: p.session(), Remote: p.addr, TCP: p.tcp != nil, Secure: ok, User: m.UserID}
 		if !ok {
 			status = knxnetip.SessionAuthFailed
+			e.Kind = EventAuthenticationFailed
 			s.o.logger.Warnf("server: %s: authentication of user %d failed", p.addr, m.UserID)
 		} else {
 			s.o.logger.Infof("server: %s: secure session of user %d", p.addr, m.UserID)
 		}
 		write(&knxnetip.SessionStatus{Status: status})
+		s.emit(e)
 		return true
 	case *knxnetip.SessionStatus:
 		// Keep alive (lastSeen is renewed once authenticated) or close.
@@ -192,10 +211,11 @@ func (s *Server) handleUDPSecure(from netip.AddrPort, m knxnetip.Message) bool {
 		}
 		// Check for room before the key agreement, and again after it.
 		s.mu.Lock()
-		room := s.sessionRoomLocked(false)
+		room, _ := s.sessionRoomLocked(false)
 		s.mu.Unlock()
 		if !room {
 			s.o.logger.Warnf("server: refuse secure session of %s: too many sessions", from)
+			s.emit(Event{Kind: EventSessionRefused, Remote: from})
 			return true
 		}
 		us := &udpSession{ctrl: reply(m.Control, from)}
@@ -206,13 +226,21 @@ func (s *Server) handleUDPSecure(from netip.AddrPort, m knxnetip.Message) bool {
 		}
 		us.id = resp.SessionID
 		s.mu.Lock()
-		if !s.sessionRoomLocked(true) {
-			s.mu.Unlock()
+		room, evicted := s.sessionRoomLocked(true)
+		if room {
+			s.usessions[us.id] = us
+		}
+		s.mu.Unlock()
+		if evicted != nil {
+			s.o.metrics.OnDropped(net.UDPAddrFromAddrPort(evicted.ctrl), "session_replaced")
+			s.o.logger.Debugf("server: secure session %d of %s replaced: not authenticated", evicted.id, evicted.ctrl)
+			s.emit(Event{Kind: EventSessionEnded, Session: evicted.id, Remote: evicted.ctrl, Err: errReplaced})
+		}
+		if !room {
 			s.o.logger.Warnf("server: refuse secure session of %s: too many sessions", from)
+			s.emit(Event{Kind: EventSessionRefused, Remote: from})
 			return true
 		}
-		s.usessions[us.id] = us
-		s.mu.Unlock()
 		s.write(us.ctrl, resp)
 		return true
 	case *knxnetip.TimerNotify:
@@ -259,12 +287,13 @@ func (s *Server) handleUDPSecure(from netip.AddrPort, m knxnetip.Message) bool {
 
 // sessionRoomLocked reports whether a new UDP session fits: the sessions
 // are bounded by maxTCP, and when they are all taken the oldest session
-// that has not authenticated gives way (with evict, it is removed). A
-// session without authentication holds no connection, so nothing else is
-// ended. Authenticated sessions are never replaced. s.mu is held.
-func (s *Server) sessionRoomLocked(evict bool) bool {
+// that has not authenticated gives way (with evict, it is removed and
+// returned, for the caller to report once s.mu is released). A session
+// without authentication holds no connection, so nothing else is ended.
+// Authenticated sessions are never replaced. s.mu is held.
+func (s *Server) sessionRoomLocked(evict bool) (bool, *udpSession) {
 	if len(s.usessions) < s.maxTCP() {
-		return true
+		return true, nil
 	}
 	var oldest *udpSession
 	var oldestAt time.Time
@@ -277,14 +306,13 @@ func (s *Server) sessionRoomLocked(evict bool) bool {
 		}
 	}
 	if oldest == nil {
-		return false
+		return false, nil
 	}
-	if evict {
-		delete(s.usessions, oldest.id)
-		s.o.metrics.OnDropped(net.UDPAddrFromAddrPort(oldest.ctrl), "session_replaced")
-		s.o.logger.Debugf("server: secure session %d of %s replaced: not authenticated", oldest.id, oldest.ctrl)
+	if !evict {
+		return true, nil
 	}
-	return true
+	delete(s.usessions, oldest.id)
+	return true, oldest
 }
 
 // writeSession sends a frame in a UDP session.
@@ -301,6 +329,10 @@ func (s *Server) writeSession(us *udpSession, to netip.AddrPort, m knxnetip.Mess
 // endSession removes a UDP session and the connections opened in it.
 func (s *Server) endSession(us *udpSession, cause error) {
 	s.mu.Lock()
+	if s.usessions[us.id] != us {
+		s.mu.Unlock()
+		return
+	}
 	delete(s.usessions, us.id)
 	var opened []*tconn
 	for _, c := range s.conns {
@@ -310,8 +342,14 @@ func (s *Server) endSession(us *udpSession, cause error) {
 	}
 	s.mu.Unlock()
 	for _, c := range opened {
-		s.disconnect(c, cause != nil, cause)
+		s.disconnect(c, cause != nil, ReasonTransportClosed, cause)
 	}
+	why := cause
+	if why == nil {
+		why = errSessionClosed
+	}
+	user, authed := us.ss.secured()
+	s.emit(Event{Kind: EventSessionEnded, Session: us.id, Remote: us.ctrl, Secure: authed, User: user, Err: why})
 }
 
 // expireSessions ends UDP sessions without frames for the session

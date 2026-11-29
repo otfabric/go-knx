@@ -24,7 +24,7 @@ A KNXnet/IP network is part of a building's control system.
 
 | Asset | Threat | What go-knx does | What it cannot do |
 |---|---|---|---|
-| The building's devices | Unauthorised telegrams (switch off heating, open blinds, trigger scenes) | Sends only what the application asks; never scans, probes or retransmits on its own beyond the protocol's one repetition | Prevent telegrams from others: plain KNXnet/IP has no authentication |
+| The building's devices | Unauthorised telegrams (switch off heating, open blinds, trigger scenes) | Sends only what the application asks; never scans, probes or retransmits on its own beyond the protocol's one repetition. A go-knx server asks the application before it admits a connection and before a telegram reaches its virtual network, when the application sets the [decision points](#decision-points) | Prevent telegrams from others: plain KNXnet/IP has no authentication |
 | Confidentiality of states | Eavesdropping on group values (presence, alarms) | — | Plain KNXnet/IP is not encrypted |
 | The host running go-knx | Malformed or hostile datagrams | Strict decoding (no panics, fuzzed), bounded frame size (1024 octets), bounded queues, bounded connections, deadlines on every wait, rate-limited routing | — |
 | A go-knx server | Resource exhaustion by many clients | Connection limit (one per tunnelling address), per-connection bounded queue, heartbeat timeout (120 s), refusal with the standard status codes; on a secure server, sessions and TCP connections that do not authenticate within 10 s end, and a new one replaces the oldest that has not authenticated when all are taken | Rate limiting per source address (not implemented) |
@@ -124,6 +124,118 @@ Behaviour that matters for security:
 - A Data Secure table starts its sending sequence number at the
   milliseconds since 2018-01-05 when none is given; persist
   `Table.Sequence()` if the clock may go backwards.
+
+## Decision points
+
+An application enforces its own admission and access rules at the
+server's boundary, not in every handler, with the decision points below.
+Each is unset by default: the server then behaves as the protocol and its
+documented defaults say (any host that reaches it may connect and send
+telegrams, except where `server.WithSecure` requires a secure session).
+
+| Class of operation | Decision point | Kind | Refusal |
+|---|---|---|---|
+| A CONNECT_REQUEST: tunnelling (link layer, busmonitor) and device management, over UDP and TCP, plain or in a secure session | `server.WithConnectAuthorizer` (`func(ctx, ConnectRequest) error`) | supplemental | CONNECT_RESPONSE with the status of a `*knxnetip.StatusError` in the error (any but E_NO_ERROR), else E_AUTHORISATION_ERROR |
+| A telegram from outside the virtual network: each L_Data.req of a tunnelling client, each routing indication from the multicast group | `server.WithTelegramAuthorizer` (`func(ctx, TelegramRequest) error`) | supplemental | a tunnel's client gets a negative L_Data.con; a routing indication is discarded |
+| The authentication of a KNX IP Secure session | `server.WithSecure`: the user table (user ID, password key, bound tunnelling address) | delegated: the table is the credentials; the server checks the session's MAC as KNX IP Secure requires, and binds the user to its address | SESSION_STATUS with `knxnetip.SessionAuthFailed` for an authentication that does not verify, `SessionUnauthenticated` for a frame of a session that has not authenticated; CONNECT_RESPONSE E_CONNECTION_TYPE for a plain connection request |
+| A group telegram to a virtual device | the device's group object flags (C, R, W, T, U) | the protocol's own access model | the telegram is not taken; no answer |
+| Remote management of the server's own device | `server.WithToolKey` (KNX Data Secure tool access), then the telegram decision of the tunnel that carries it | the protocol's own security | no answer |
+
+Both callbacks are supplemental: the server asks them after the checks
+the protocol and its configuration require, and they can only refuse
+what those allow. Neither replaces `WithSecure` or `WithToolKey`.
+
+### `server.WithConnectAuthorizer`
+
+- **Where it runs.** On the goroutine that read the request, with no
+  lock held: over UDP the server's one read loop, which every UDP client,
+  search, description and routing indication waits for meanwhile; over
+  TCP the connection's own goroutine.
+- **What it holds.** The request holds nothing of the server but, over
+  TCP, its TCP slot (tunnelling addresses + 4). No channel or address is
+  taken before the decision. The client waits for its CONNECT_RESPONSE.
+- **Its context.** No deadline. Cancelled when the server closes and,
+  over TCP, when the server closes the TCP connection (Close, or a newer
+  connection replaces it on a secure server). A client that goes away
+  does not cancel it.
+- **What ends a pending decision.** The server's Close, the end of the
+  TCP connection, and the end of the secure session over UDP the request
+  came in. A decision that allows after one of them has refused
+  (`server.ErrDecisionEnded`), and no answer is sent. One that returns an
+  error, panics or calls `runtime.Goexit` refuses
+  (`server.ErrDecisionFailed` for the last two). A decision that blocks
+  grants nothing and holds what is listed above until it returns or the
+  server closes: the server cannot end the callback.
+- **Its input.** `server.ConnectRequest`, a description: the kind of
+  connection, the remote address (a network address, not authenticated;
+  a UDP source can be forged), TCP or UDP, and for a secure session its
+  user (verified by the session's authentication) and identifier; the
+  individual address the client asked for in an extended CRI (claimed).
+  Changing it changes nothing.
+- **What it grants.** The connection, for its life: the server does not
+  ask again. The grant ends with the connection (`EventDisconnected`:
+  the client's DISCONNECT_REQUEST, heartbeat timeout, two missing
+  acknowledgements, the end of its TCP connection or secure session, a
+  CONNECT_REQUEST from the same endpoints, Close).
+  `server.Server.CloseConnection(id)` ends it from the application. A
+  device management connection, once granted, reads every property and
+  writes the friendly name without a further decision.
+- **Close from the decision.** Close waits for the read loop, which
+  waits for the decision: call it from another goroutine. The request
+  is then refused.
+
+### `server.WithTelegramAuthorizer`
+
+- **Where it runs.** On the goroutine that read the frame, with no lock
+  held: over UDP the server's one read loop (every UDP client, search,
+  description and routing indication waits for it), over TCP the
+  connection's own goroutine.
+- **What it holds.** The connection keeps its channel and address; over
+  UDP the request has already been acknowledged (TUNNELLING_ACK), and the
+  client waits for the L_Data.con (`tunnel.WithConfirm`). The client's
+  next requests wait in the socket. A routing indication holds nothing.
+- **Its context.** No deadline. Cancelled when the server closes and, for
+  a tunnel, when the connection ends (`CloseConnection`, a heartbeat
+  timeout, the end of its TCP connection or secure session).
+- **What ends a pending decision.** The server's Close and, for a tunnel,
+  the end of its connection. A decision that allows after either has
+  refused (`server.ErrDecisionEnded`): the telegram is not distributed.
+  An error, a panic or `runtime.Goexit` refuses.
+- **Its input.** `server.TelegramRequest`, a description: the origin
+  (tunnel or routing), the connection's identifier and channel, the
+  remote address (not authenticated), whether it came over KNX IP Secure
+  and the session's verified user, and a copy of the frame with its
+  destination, service and the values it writes. Its source address is
+  claimed by the sender, except on a secure tunnel, where the server has
+  checked that it is the tunnel's own (a zero source is replaced by the
+  tunnel's address before the decision). Changing the request, its frame
+  included, changes nothing.
+- **Where it applies.** Before the telegram reaches anything: the other
+  tunnelling clients, the virtual devices (whose flags apply after it),
+  `Subscribe`, the remote management of the server's own device (a
+  property write of the friendly name included), and the multicast group.
+  Telegrams of the server itself (`Send`, `GroupWrite`, `Transmit`) and of
+  its virtual devices are the application's and are not asked.
+- **What it grants.** One telegram.
+- **Close from the decision.** As above: from another goroutine; the
+  telegram is then refused.
+
+### Facts
+
+Every decision, and every refusal by the server's own checks, is a
+`server.Event` (`server.WithEvents`), keyed by the connection's
+identifier (`Event.Conn`, never reused, unlike the channel) and the
+secure session's: [OBSERVABILITY.md](OBSERVABILITY.md#events).
+
+### Classes without a decision point
+
+Listed in [LIMITATIONS.md](LIMITATIONS.md#decision-points): the
+connections a TCP client opens before a CONNECT_REQUEST, search and
+description (answers the standard requires to whoever asks), the
+requests inside a granted connection (heartbeat, tunnelling features,
+device management properties), and on the client side what the
+application sends and what a tool asks a client with Data Secure to send
+for it.
 
 ## Recommendations
 

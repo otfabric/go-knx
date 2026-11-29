@@ -98,12 +98,27 @@ further error up to 1 s, 5 ms again after a success (`internal/backoff`).
 `Close` ends a pause.
 
 The application's callbacks (`client.Client.OnTelegram`,
-`server.Server.Subscribe`, the `OnChange` handler of a device in a server)
-run on these goroutines with no lock held. They may call the methods of the
-client or server, except `Close`, which waits for the goroutine they run
-on. A callback that does not return normally is stopped where the library
-called it and logged at error level with its stack (`internal/guard`); the
-goroutine goes on. Every consumer gets its own copy of a telegram: each
+`server.Server.Subscribe`, the `OnChange` handler of a device in a server,
+`tunnel.WithStateHandler`, and the server's decision points and event
+hook) are called from these goroutines, which wait for them, with no lock
+held. Each call runs on a goroutine of its own (`internal/guard`), so that
+`runtime.Goexit` in a callback ends only that goroutine and not the reader
+that called it. They may call the methods of the client or server, except
+`Close`, which waits for the goroutine that called them. A callback that
+does not return normally is stopped where the library called it and
+logged at error level with its stack; the goroutine goes on, and a
+decision that did not return normally refuses. `knx.Metrics` methods run
+on the library's goroutine, with their panics recovered.
+
+The server asks its decision points on the goroutine that read the frame:
+`WithConnectAuthorizer` after its own checks of a CONNECT_REQUEST and
+before it takes a channel, `WithTelegramAuthorizer` after the sequence and
+source checks of a telegram and before `distribute`. Their context is the
+server's (cancelled by `Close`) or, for a telegram, the connection's
+(cancelled when it ends); after a decision allows, the server checks both
+again and refuses when either has ended. Every connection has an
+identifier that is never reused (`Connection.ID`, `Event.Conn`), and
+`WithEvents` reports its facts keyed by it. Every consumer gets its own copy of a telegram: each
 subscription, callback and read of a client a copy of the frame and the
 value (the last one the decoded telegram itself), each `Subscribe`
 callback of a server a copy of the frame it then distributes.

@@ -312,7 +312,7 @@ WithLogger sets the logger. Logging is silent by default.
 func WithMetrics(m knx.Metrics) Option
 ```
 
-WithMetrics sets the metrics callbacks.
+WithMetrics sets the metrics callbacks. A method that panics is recovered and logged at error level; the connection goes on as if it had returned.
 
 #### func WithNAT
 
@@ -368,7 +368,7 @@ WithSessionKeepAlive sets the idle time after which a KNX IP Secure session ([Wi
 func WithStateHandler(f func(knx.State, error)) Option
 ```
 
-WithStateHandler calls f on every state change, with the error that caused it (nil for a normal change). f must not block or call the Conn.
+WithStateHandler calls f on every state change, with the error that caused it (nil for a normal change). f must not block or call the Conn. An f that does not return normally (a panic, runtime.Goexit) is stopped there and logged at error level with its stack; the Conn goes on as if it had returned.
 
 #### func WithTCP
 

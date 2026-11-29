@@ -48,6 +48,7 @@ type Option func(*options) error
 type options struct {
 	logger            knx.Logger
 	metrics           knx.Metrics
+	mon               bool // metrics are configured: build the per-frame arguments
 	local             string
 	dial              func(ctx context.Context, network, address string) (net.Conn, error)
 	nat               bool
@@ -110,7 +111,9 @@ func WithLogger(l knx.Logger) Option {
 	}
 }
 
-// WithMetrics sets the metrics callbacks.
+// WithMetrics sets the metrics callbacks. A method that panics is
+// recovered and logged at error level; the connection goes on as if it
+// had returned.
 func WithMetrics(m knx.Metrics) Option {
 	return func(o *options) error {
 		if m == nil {
@@ -298,6 +301,9 @@ func WithReconnect(min, max time.Duration) Option {
 
 // WithStateHandler calls f on every state change, with the error that
 // caused it (nil for a normal change). f must not block or call the Conn.
+// An f that does not return normally (a panic, runtime.Goexit) is stopped
+// there and logged at error level with its stack; the Conn goes on as if
+// it had returned.
 func WithStateHandler(f func(knx.State, error)) Option {
 	return func(o *options) error { o.stateFunc = f; return nil }
 }

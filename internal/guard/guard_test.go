@@ -4,6 +4,8 @@ package guard
 
 import (
 	"fmt"
+	"net"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -88,4 +90,76 @@ func TestReport(t *testing.T) {
 	if !strings.HasPrefix(got, "device.Device.Handle did not return normally: runtime error: integer divide by zero\n") || !strings.Contains(got, "guard.Run") {
 		t.Errorf("entry without the call, its value or its stack:\n%s", got)
 	}
+}
+
+// TestRunGoexit: a call that ends its goroutine with runtime.Goexit is a
+// Failure with ErrGoexit, its deferred calls run, and the goroutine of the
+// caller goes on.
+func TestRunGoexit(t *testing.T) {
+	after := false
+	fail := Run("server.Subscribe", func() {
+		defer func() { after = true }()
+		runtime.Goexit()
+	})
+	if fail == nil || fail.Value != ErrGoexit || fail.Name != "server.Subscribe" {
+		t.Fatalf("failure %+v, want server.Subscribe with ErrGoexit", fail)
+	}
+	if !after {
+		t.Error("the deferred calls of the callback did not run")
+	}
+	if !strings.Contains(fail.Error(), "runtime.Goexit") {
+		t.Errorf("Error() = %q does not name runtime.Goexit", fail.Error())
+	}
+	// This goroutine is still running: the next call works.
+	if fail := Run("server.Subscribe", func() {}); fail != nil {
+		t.Errorf("a call that returns after a Goexit: %v", fail)
+	}
+}
+
+// panicky panics in every method.
+type panicky struct{}
+
+func (panicky) OnConnect(net.Addr, uint8)             { panic("OnConnect") }
+func (panicky) OnDisconnect(net.Addr, uint8, error)   { panic("OnDisconnect") }
+func (panicky) OnFrameSent(net.Addr, uint16, int)     { panic("OnFrameSent") }
+func (panicky) OnFrameReceived(net.Addr, uint16, int) { panic("OnFrameReceived") }
+func (panicky) OnDecodeError(net.Addr, error)         { panic("OnDecodeError") }
+func (panicky) OnRetransmit(net.Addr, uint8)          { panic("OnRetransmit") }
+func (panicky) OnDropped(net.Addr, string)            { panic("OnDropped") }
+
+// TestMetrics: every method of a guarded Metrics recovers its panic and
+// logs it with the method's name; metrics that collect nothing are not
+// wrapped.
+func TestMetrics(t *testing.T) {
+	r := &recorder{Logger: knx.NopLogger()}
+	m := Metrics(panicky{}, r)
+	if Metrics(m, r) != m {
+		t.Error("a guarded Metrics is wrapped again")
+	}
+	m.OnConnect(nil, 1)
+	m.OnDisconnect(nil, 1, nil)
+	m.OnFrameSent(nil, 0, 0)
+	m.OnFrameReceived(nil, 0, 0)
+	m.OnDecodeError(nil, nil)
+	m.OnRetransmit(nil, 1)
+	m.OnDropped(nil, "x")
+	names := []string{"OnConnect", "OnDisconnect", "OnFrameSent", "OnFrameReceived", "OnDecodeError", "OnRetransmit", "OnDropped"}
+	if len(r.entries) != len(names) {
+		t.Fatalf("%d entries, want %d", len(r.entries), len(names))
+	}
+	for i, n := range names {
+		if want := "knx.Metrics." + n + " did not return normally: " + n + "\n"; !strings.HasPrefix(r.entries[i], want) {
+			t.Errorf("entry %d = %q, want prefix %q", i, r.entries[i], want)
+		}
+	}
+	for _, nop := range []knx.Metrics{nil, knx.NopMetrics{}, &knx.NopMetrics{}} {
+		if !IsNop(nop) || Metrics(nop, r) != nop {
+			t.Errorf("%T: IsNop %t, wrapped", nop, IsNop(nop))
+		}
+	}
+	if IsNop(m) {
+		t.Error("IsNop of a guarded Metrics")
+	}
+	// A nil logger: the panic is still recovered.
+	Metrics(panicky{}, nil).OnDropped(nil, "x")
 }

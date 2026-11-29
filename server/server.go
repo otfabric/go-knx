@@ -31,6 +31,17 @@
 // Raw tunnelling and other connection types are refused with the standard
 // status codes. It is not an emulation of a KNX TP line or of a physical
 // device's management.
+//
+// An application enforces its own admission and access rules with two
+// decision points, both supplemental (they run after the server's own
+// checks and can only refuse): [WithConnectAuthorizer] for every
+// CONNECT_REQUEST, and [WithTelegramAuthorizer] for every telegram that
+// reaches the virtual network from a tunnel or from routing. A decision
+// that fails, panics or allows after the server or the connection ended
+// refuses. [WithEvents] reports the security-relevant facts (connections
+// opened, refused and ended, authentication of secure sessions, limits,
+// decisions) as typed [Event] values keyed by connection; [Server.CloseConnection]
+// ends a connection. SECURITY.md documents each decision point.
 package server
 
 import (
@@ -82,8 +93,14 @@ type Telegram struct {
 	Frame   *cemi.LData
 }
 
-// Connection describes a tunnelling connection.
+// Connection describes a KNXnet/IP connection: tunnelling, busmonitor or
+// device management.
 type Connection struct {
+	// ID identifies the connection for the life of the Server, unlike
+	// Channel, which a later connection takes again: Event.Conn, and the
+	// argument of CloseConnection.
+	ID       uint64
+	Kind     ConnectionKind
 	Channel  uint8
 	Address  knx.IndividualAddress
 	Control  netip.AddrPort
@@ -125,6 +142,12 @@ type Server struct {
 	rsynced   chan struct{}        // closed when its synchronisation has ended
 	closing   chan struct{}
 	wg        sync.WaitGroup
+
+	// ctx is cancelled by Close: the context of the decisions.
+	ctx    context.Context
+	cancel context.CancelFunc
+	lastID uint64 // the last connection identifier given; s.mu
+	mon    bool   // metrics are configured: build the per-frame arguments
 }
 
 // New returns a server; [Server.Start] or [Server.Serve] opens its
@@ -156,7 +179,10 @@ func New(opts ...Option) (*Server, error) {
 	if o.secureRouting != nil && !o.routing {
 		return nil, invalid("WithSecureRouting needs WithRouting(true)")
 	}
-	s := &Server{o: o, usessions: map[uint16]*udpSession{}, conns: map[uint8]*tconn{}, tcpConns: map[*tcpConn]struct{}{}, taps: map[int]func(Telegram){}, closing: make(chan struct{}), rsynced: make(chan struct{}), startTime: time.Now()}
+	o.metrics = guard.Metrics(o.metrics, o.logger)
+	s := &Server{o: o, usessions: map[uint16]*udpSession{}, conns: map[uint8]*tconn{}, tcpConns: map[*tcpConn]struct{}{}, taps: map[int]func(Telegram){}, closing: make(chan struct{}), rsynced: make(chan struct{}), startTime: time.Now(),
+		mon: !guard.IsNop(o.metrics)}
+	s.ctx, s.cancel = context.WithCancel(context.Background())
 	if o.routing {
 		s.flow = flowctl.New(o.routingRate)
 		s.flow.SetMaxPause(o.routingMaxPause)
@@ -187,13 +213,14 @@ func (s *Server) AddDevice(d *device.Device) {
 // Subscribe calls f, synchronously, for every telegram on the virtual
 // network; it must not block. The returned function removes it.
 //
-// f runs on the goroutine that distributes the telegram: a reader of the
-// server, its janitor, or the caller of Send, GroupWrite or Transmit. It
-// may call the server's methods, the returned function included, but not
-// Close: Close waits for the goroutine f runs on, so call it from another
-// goroutine. Several goroutines may call f at the same time. An f that
-// does not return normally is stopped there and logged at error level
-// with its stack; the telegram is distributed as if f had returned.
+// f is called from the goroutine that distributes the telegram, which
+// waits for it: a reader of the server, its janitor, or the caller of
+// Send, GroupWrite or Transmit. It may call the server's methods, the
+// returned function included, but not Close: Close waits for that
+// goroutine, so call it from another goroutine. Several goroutines may
+// call f at the same time. An f that does not return normally (a panic,
+// runtime.Goexit) is stopped there and logged at error level with its
+// stack; the telegram is distributed as if f had returned.
 func (s *Server) Subscribe(f func(Telegram)) (cancel func()) {
 	s.mu.Lock()
 	s.tapID++
@@ -459,7 +486,7 @@ func (s *Server) Connections() []Connection {
 	out := make([]Connection, 0, len(s.conns))
 	for _, c := range s.conns {
 		c.mu.Lock()
-		out = append(out, Connection{Channel: c.channel, Address: c.addr, Control: c.ctrl, Data: c.data, LastSeen: c.lastSeen})
+		out = append(out, Connection{ID: c.id, Kind: c.kind, Channel: c.channel, Address: c.addr, Control: c.ctrl, Data: c.data, LastSeen: c.lastSeen})
 		c.mu.Unlock()
 	}
 	return out
@@ -474,6 +501,7 @@ func (s *Server) Close() error {
 		return nil
 	}
 	s.closed = true
+	s.cancel()
 	conns := make([]*tconn, 0, len(s.conns))
 	for _, c := range s.conns {
 		conns = append(conns, c)
@@ -485,7 +513,7 @@ func (s *Server) Close() error {
 	}
 	s.mu.Unlock()
 	for _, c := range conns {
-		s.disconnect(c, true, nil)
+		s.disconnect(c, true, ReasonClose, nil)
 	}
 	if rtimer != nil {
 		rtimer.Stop()
@@ -526,7 +554,9 @@ func (s *Server) writeRaw(to netip.AddrPort, b []byte, service knxnetip.ServiceT
 		s.o.logger.Debugf("server: write %s to %s: %v", service, to, err)
 		return
 	}
-	s.o.metrics.OnFrameSent(net.UDPAddrFromAddrPort(to), uint16(service), len(b))
+	if s.mon {
+		s.o.metrics.OnFrameSent(net.UDPAddrFromAddrPort(to), uint16(service), len(b))
+	}
 }
 
 // endpoint returns the server's endpoint as seen from peer.
@@ -576,14 +606,15 @@ func (s *Server) readLoop(read func([]byte) (int, netip.AddrPort, error)) {
 		}
 		retry.Reset()
 		from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
-		fa := net.UDPAddrFromAddrPort(from)
 		m, err := knxnetip.Parse(buf[:n])
 		if err != nil {
-			s.o.metrics.OnDecodeError(fa, err)
+			s.o.metrics.OnDecodeError(net.UDPAddrFromAddrPort(from), err)
 			s.o.logger.Debugf("server: drop datagram from %s: %v", from, err)
 			continue
 		}
-		s.o.metrics.OnFrameReceived(fa, uint16(m.Service()), n)
+		if s.mon {
+			s.o.metrics.OnFrameReceived(net.UDPAddrFromAddrPort(from), uint16(m.Service()), n)
+		}
 		if s.handleUDPSecure(from, m) {
 			continue
 		}
@@ -651,12 +682,12 @@ func (s *Server) handle(p peer, m knxnetip.Message) {
 		}
 		// Remove the connection first: once the client has the response,
 		// the channel is gone.
-		s.disconnect(c, false, nil)
+		s.disconnect(c, false, ReasonClientDisconnect, nil)
 		s.reply(p, m.Control, &knxnetip.DisconnectResponse{Channel: m.Channel, Status: knxnetip.StatusNoError})
 	case *knxnetip.DisconnectResponse:
 		// The answer to our own DISCONNECT_REQUEST; the connection is gone.
 	case *knxnetip.TunnellingRequest:
-		if c := s.conn(m.Channel); c != nil && c.from(p) && c.kind != kindDevMgmt {
+		if c := s.conn(m.Channel); c != nil && c.from(p) && c.kind != KindDeviceManagement {
 			c.onRequest(p, m)
 		} else {
 			s.o.metrics.OnDropped(net.UDPAddrFromAddrPort(from), "unknown_channel")
@@ -666,7 +697,7 @@ func (s *Server) handle(p peer, m knxnetip.Message) {
 			offerSeq(c.ackCh, ack{seq: m.Seq, status: m.Status})
 		}
 	case *knxnetip.DeviceConfigurationRequest:
-		if c := s.conn(m.Channel); c != nil && c.from(p) && c.kind == kindDevMgmt {
+		if c := s.conn(m.Channel); c != nil && c.from(p) && c.kind == KindDeviceManagement {
 			c.onDeviceConfiguration(p, m)
 		} else {
 			s.o.metrics.OnDropped(net.UDPAddrFromAddrPort(from), "unknown_channel")
@@ -676,7 +707,7 @@ func (s *Server) handle(p peer, m knxnetip.Message) {
 			offerSeq(c.ackCh, ack{seq: m.Seq, status: m.Status})
 		}
 	case *knxnetip.TunnellingFeature:
-		if c := s.conn(m.Channel); c != nil && c.from(p) && c.kind != kindDevMgmt {
+		if c := s.conn(m.Channel); c != nil && c.from(p) && c.kind != KindDeviceManagement {
 			c.onFeature(p, m)
 		}
 	case *knxnetip.RoutingIndication:
@@ -689,6 +720,10 @@ func (s *Server) handle(p peer, m knxnetip.Message) {
 			return
 		}
 		if ld, ok := f.(*cemi.LData); ok && ld.MsgCode == cemi.LDataInd {
+			if err := s.authorizeTelegram(nil, p, FromRouting, ld); err != nil {
+				s.o.logger.Debugf("server: routing indication from %s to %04X refused: %v", from, ld.Destination, err)
+				return
+			}
 			s.distribute(Telegram{Origin: FromRouting, Frame: ld}, nil)
 		}
 	case *knxnetip.RoutingBusy:
@@ -885,8 +920,12 @@ const maxDevMgmt = 4
 func (s *Server) onConnect(p peer, m *knxnetip.ConnectRequest) {
 	from := p.addr
 	ctrl := reply(m.Control, from)
+	user, authed := p.secured()
+	ev := Event{Kind: EventConnectRefused, Session: p.session(), Remote: from, TCP: p.tcp != nil, Secure: authed, User: user}
 	refuse := func(st knxnetip.Status) {
 		s.reply(p, m.Control, &knxnetip.ConnectResponse{Status: st})
+		ev.Status = st
+		s.emit(ev)
 	}
 	// UDP HPAIs over UDP, TCP HPAIs over TCP.
 	want := knxnetip.IPv4UDP
@@ -897,30 +936,45 @@ func (s *Server) onConnect(p peer, m *knxnetip.ConnectRequest) {
 		refuse(knxnetip.StatusHostProtocolType)
 		return
 	}
-	user, authed := p.secured()
 	if s.o.secure != nil && !authed {
 		refuse(knxnetip.StatusConnectionType)
 		return
 	}
-	var kind connKind
+	var kind ConnectionKind
 	switch {
 	case m.CRI.Type == knxnetip.DeviceManagementConnection:
-		kind = kindDevMgmt
+		kind = KindDeviceManagement
 	case m.CRI.Type != knxnetip.TunnelConnection:
 		refuse(knxnetip.StatusConnectionType)
 		return
 	case m.CRI.Layer == knxnetip.TunnelLinkLayer:
-		kind = kindTunnel
+		kind = KindTunnel
 	case m.CRI.Layer == knxnetip.TunnelBusmonitor:
-		kind = kindBusmonitor
+		kind = KindBusmonitor
 	default:
 		refuse(knxnetip.StatusTunnellingLayer)
 		return
 	}
-	if s.o.secure != nil && kind == kindDevMgmt && user != 1 {
+	if s.o.secure != nil && kind == KindDeviceManagement && user != 1 {
 		// Device management is for the management user (user 1), as
 		// Calimero's secure server has it.
 		refuse(knxnetip.StatusConnectionType)
+		return
+	}
+	ev.ConnectionKind = kind
+	req := ConnectRequest{Kind: kind, Remote: from, TCP: p.tcp != nil, Secure: authed, User: user, Session: ev.Session}
+	if m.CRI.HasAddress {
+		req.Address = m.CRI.Address
+	}
+	if err := s.authorizeConnect(p, req); err != nil {
+		ev.Err = err
+		if errors.Is(err, ErrDecisionEnded) {
+			// The server or the client's transport is gone: no answer.
+			s.emit(ev)
+			return
+		}
+		s.o.logger.Debugf("server: connect from %s refused: %v", from, err)
+		refuse(connectStatus(err))
 		return
 	}
 	data := reply(m.Data, from)
@@ -932,15 +986,21 @@ func (s *Server) onConnect(p peer, m *knxnetip.ConnectRequest) {
 		dataHPAI = knxnetip.TCPHPAI()
 	}
 	crd := func(c *tconn) knxnetip.CRD {
-		if c.kind == kindDevMgmt {
+		if c.kind == KindDeviceManagement {
 			return knxnetip.CRD{Type: knxnetip.DeviceManagementConnection}
 		}
 		return knxnetip.CRD{Type: knxnetip.TunnelConnection, Address: c.addr}
 	}
 
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || (p.us != nil && s.usessions[p.us.id] != p.us) {
+		// The server closed, or the secure session ended, while the
+		// request was decided: no answer.
 		s.mu.Unlock()
+		if s.o.connectAuth != nil {
+			ev.Err = ErrDecisionEnded
+			s.emit(ev)
+		}
 		return
 	}
 	// A CONNECT_REQUEST from the endpoints of an existing connection (a
@@ -954,8 +1014,14 @@ func (s *Server) onConnect(p peer, m *knxnetip.ConnectRequest) {
 			c := s.newConn(kind, old.channel, old.addr, ctrl, data, p)
 			s.conns[old.channel] = c
 			s.mu.Unlock()
-			old.closeOnce.Do(func() { close(old.done) })
+			old.end()
+			s.o.metrics.OnDisconnect(net.UDPAddrFromAddrPort(old.ctrl), old.channel, errReplacedConn)
+			gone := s.connEvent(EventDisconnected, old)
+			gone.Reason, gone.Err = ReasonReplaced, errReplacedConn
+			s.emit(gone)
 			s.reply(p, m.Control, &knxnetip.ConnectResponse{Channel: c.channel, Data: dataHPAI, CRD: crd(c)})
+			s.o.metrics.OnConnect(net.UDPAddrFromAddrPort(ctrl), c.channel)
+			s.emit(s.connEvent(EventConnected, c))
 			s.o.logger.Infof("server: channel %d reconnected from %s: sequence counters reset", c.channel, ctrl)
 			s.wg.Add(1)
 			go c.sender()
@@ -965,7 +1031,7 @@ func (s *Server) onConnect(p peer, m *knxnetip.ConnectRequest) {
 	used := map[knx.IndividualAddress]bool{}
 	devmgmt := 0
 	for _, c := range s.conns {
-		if c.kind == kindDevMgmt {
+		if c.kind == KindDeviceManagement {
 			devmgmt++
 		} else {
 			used[c.addr] = true
@@ -978,21 +1044,21 @@ func (s *Server) onConnect(p peer, m *knxnetip.ConnectRequest) {
 		monitors, links := 0, 0
 		for _, c := range s.conns {
 			switch c.kind {
-			case kindBusmonitor:
+			case KindBusmonitor:
 				monitors++
-			case kindTunnel:
+			case KindTunnel:
 				links++
-			case kindDevMgmt:
+			case KindDeviceManagement:
 			}
 		}
-		if (kind == kindBusmonitor && links > 0) || (kind == kindTunnel && monitors > 0) {
+		if (kind == KindBusmonitor && links > 0) || (kind == KindTunnel && monitors > 0) {
 			s.mu.Unlock()
 			refuse(knxnetip.StatusNoMoreConnections)
 			return
 		}
 	}
 	var addr knx.IndividualAddress
-	if kind == kindDevMgmt {
+	if kind == KindDeviceManagement {
 		if devmgmt >= maxDevMgmt {
 			s.mu.Unlock()
 			refuse(knxnetip.StatusNoMoreConnections)
@@ -1064,6 +1130,7 @@ func (s *Server) onConnect(p peer, m *knxnetip.ConnectRequest) {
 
 	s.reply(p, m.Control, &knxnetip.ConnectResponse{Channel: ch, Data: dataHPAI, CRD: crd(c)})
 	s.o.metrics.OnConnect(net.UDPAddrFromAddrPort(ctrl), ch)
+	s.emit(s.connEvent(EventConnected, c))
 	transport := "udp"
 	if p.tcp != nil {
 		transport = "tcp"
@@ -1073,11 +1140,20 @@ func (s *Server) onConnect(p peer, m *knxnetip.ConnectRequest) {
 	go c.sender()
 }
 
-// newConn returns the state of a new connection, sequence counters at 0.
-func (s *Server) newConn(kind connKind, ch uint8, addr knx.IndividualAddress, ctrl, data netip.AddrPort, p peer) *tconn {
-	return &tconn{s: s, kind: kind, channel: ch, addr: addr, ctrl: ctrl, data: data, tcp: p.tcp, us: p.us, lastSeen: time.Now(),
-		queue: make(chan out, s.o.queueSize), ackCh: make(chan ack, 1), done: make(chan struct{})}
+// newConn returns the state of a new connection, sequence counters at 0,
+// with the next connection identifier; s.mu is held.
+func (s *Server) newConn(kind ConnectionKind, ch uint8, addr knx.IndividualAddress, ctrl, data netip.AddrPort, p peer) *tconn {
+	s.lastID++
+	user, authed := p.secured()
+	c := &tconn{s: s, kind: kind, id: s.lastID, channel: ch, addr: addr, ctrl: ctrl, data: data, remote: p.addr, tcp: p.tcp, us: p.us, secure: authed, user: user,
+		lastSeen: time.Now(), queue: make(chan out, s.o.queueSize), ackCh: make(chan ack, 1), done: make(chan struct{})}
+	c.ctx, c.cancel = context.WithCancel(s.ctx)
+	return c
 }
+
+// errReplacedConn is the cause of a connection that a CONNECT_REQUEST
+// from its endpoints replaced (ReasonReplaced).
+var errReplacedConn = errors.New("replaced by a new connection request from the same endpoints")
 
 // secureAddress returns the tunnelling address bound to an
 // authenticated secure user, 0 for none.
@@ -1088,20 +1164,24 @@ func (s *Server) secureAddress(user uint8, authed bool) knx.IndividualAddress {
 	return s.o.secure.users[user].Address
 }
 
-// disconnect removes a connection; notify sends DISCONNECT_REQUEST to the
-// client.
-func (s *Server) disconnect(c *tconn, notify bool, cause error) {
+// disconnect removes a connection for reason; notify sends
+// DISCONNECT_REQUEST to the client. It reports whether it removed it: a
+// connection removed before is not reported again.
+func (s *Server) disconnect(c *tconn, notify bool, reason Reason, cause error) bool {
 	s.mu.Lock()
 	if s.conns[c.channel] != c {
 		s.mu.Unlock()
-		return
+		return false
 	}
 	delete(s.conns, c.channel)
 	s.mu.Unlock()
-	c.closeOnce.Do(func() { close(c.done) })
+	c.end()
 	// Record the disconnection before telling the client, so that
 	// metrics never lag behind what the client sees.
 	s.o.metrics.OnDisconnect(net.UDPAddrFromAddrPort(c.ctrl), c.channel, cause)
+	e := s.connEvent(EventDisconnected, c)
+	e.Reason, e.Err = reason, cause
+	s.emit(e)
 	if notify {
 		switch {
 		case c.tcp != nil:
@@ -1113,7 +1193,8 @@ func (s *Server) disconnect(c *tconn, notify bool, cause error) {
 			s.write(c.ctrl, &knxnetip.DisconnectRequest{Channel: c.channel, Control: s.endpoint(c.ctrl)})
 		}
 	}
-	s.o.logger.Infof("server: channel %d disconnected (%v)", c.channel, cause)
+	s.o.logger.Infof("server: channel %d disconnected (%s: %v)", c.channel, reason, cause)
+	return true
 }
 
 // janitor closes connections without heartbeat.
@@ -1141,7 +1222,7 @@ func (s *Server) janitor() {
 		}
 		s.mu.Unlock()
 		for _, c := range stale {
-			s.disconnect(c, true, fmt.Errorf("%w: no heartbeat for %v", knx.ErrConnectionLost, s.o.aliveTime))
+			s.disconnect(c, true, ReasonHeartbeat, fmt.Errorf("%w: no heartbeat for %v", knx.ErrConnectionLost, s.o.aliveTime))
 		}
 		s.expireSessions()
 		// The own device's transport layer: unacknowledged answers.
@@ -1242,9 +1323,9 @@ func (s *Server) distribute(t Telegram, origin *tconn) {
 	var busmon []byte
 	for _, c := range targets {
 		switch c.kind {
-		case kindTunnel:
+		case KindTunnel:
 			c.enqueue(out{cemi: b})
-		case kindBusmonitor:
+		case KindBusmonitor:
 			if busmon == nil {
 				// The frame as it came: a request is a first
 				// transmission on the bus, an indication may be a
@@ -1254,7 +1335,7 @@ func (s *Server) distribute(t Telegram, origin *tconn) {
 			if busmon != nil {
 				c.enqueue(out{cemi: busmon})
 			}
-		case kindDevMgmt:
+		case KindDeviceManagement:
 			// Device management connections carry no telegrams.
 		}
 	}
@@ -1267,9 +1348,12 @@ func (s *Server) distribute(t Telegram, origin *tconn) {
 		}
 	}
 	for _, d := range devices {
-		// Handle calls the device's OnChange handler.
+		// Handle calls the device's OnChange handler. The closure takes a
+		// copy of ind: capturing ind itself would move it to the heap for
+		// every telegram, devices or none.
 		var resps []*cemi.LData
-		guard.Report(s.o.logger, guard.Run("device.Device.Handle", func() { resps = d.Handle(ind) }))
+		in := ind
+		guard.Report(s.o.logger, guard.Run("device.Device.Handle", func() { resps = d.Handle(in) }))
 		for _, resp := range resps {
 			s.distribute(Telegram{Origin: FromDevice, Frame: resp}, nil)
 		}

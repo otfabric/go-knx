@@ -35,6 +35,7 @@ import (
 	"github.com/otfabric/go-knx/cemi"
 	"github.com/otfabric/go-knx/internal/backoff"
 	"github.com/otfabric/go-knx/internal/flowctl"
+	"github.com/otfabric/go-knx/internal/guard"
 	"github.com/otfabric/go-knx/internal/mcast"
 	"github.com/otfabric/go-knx/internal/udp"
 	"github.com/otfabric/go-knx/knxnetip"
@@ -63,6 +64,7 @@ type options struct {
 	ttl       int
 	logger    knx.Logger
 	metrics   knx.Metrics
+	mon       bool // metrics are configured: build the per-frame arguments
 	secure    *secureOptions
 	serial    [6]byte
 }
@@ -201,7 +203,9 @@ func WithLogger(l knx.Logger) Option {
 	}
 }
 
-// WithMetrics sets the metrics callbacks.
+// WithMetrics sets the metrics callbacks. A method that panics is
+// recovered and logged at error level; the connection goes on as if it
+// had returned.
 func WithMetrics(m knx.Metrics) Option {
 	return func(o *options) error {
 		if m != nil {
@@ -264,6 +268,8 @@ func listen(ctx context.Context, opts ...Option) (*Conn, error) {
 			return nil, err
 		}
 	}
+	o.metrics = guard.Metrics(o.metrics, o.logger)
+	o.mon = !guard.IsNop(o.metrics)
 	group, err := udp.ResolveEndpoint(ctx, o.group, knxnetip.Port)
 	if err != nil {
 		return nil, err
@@ -479,7 +485,9 @@ func (c *Conn) transmit(ctx context.Context, frame []byte, service knxnetip.Serv
 	if _, err := c.sock.WriteToUDPAddrPort(frame, c.group); err != nil {
 		return fmt.Errorf("routing: send: %w", err)
 	}
-	c.o.metrics.OnFrameSent(net.UDPAddrFromAddrPort(c.group), uint16(service), len(frame))
+	if c.o.mon {
+		c.o.metrics.OnFrameSent(net.UDPAddrFromAddrPort(c.group), uint16(service), len(frame))
+	}
 	return nil
 }
 
@@ -537,7 +545,12 @@ func (c *Conn) readLoop(read func([]byte) (int, netip.AddrPort, error)) {
 		}
 		retry.Reset()
 		from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
-		fa := net.UDPAddrFromAddrPort(from)
+		// The address is built for configured metrics only: unset, a
+		// frame allocates nothing for them.
+		var fa *net.UDPAddr
+		if c.o.mon {
+			fa = net.UDPAddrFromAddrPort(from)
+		}
 		if c.o.loopback {
 			h := sha256.Sum256(buf[:n])
 			c.mu.Lock()

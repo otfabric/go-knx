@@ -18,6 +18,8 @@ What it implements:
 
 Raw tunnelling and other connection types are refused with the standard status codes. It is not an emulation of a KNX TP line or of a physical device's management.
 
+An application enforces its own admission and access rules with two decision points, both supplemental (they run after the server's own checks and can only refuse): [WithConnectAuthorizer](#func-withconnectauthorizer) for every CONNECT\_REQUEST, and [WithTelegramAuthorizer](#func-withtelegramauthorizer) for every telegram that reaches the virtual network from a tunnel or from routing. A decision that fails, panics or allows after the server or the connection ended refuses. [WithEvents](#func-withevents) reports the security-relevant facts (connections opened, refused and ended, authentication of secure sessions, limits, decisions) as typed [Event](#type-event) values keyed by connection; [Server.CloseConnection](#func-server-closeconnection) ends a connection. SECURITY.md documents each decision point.
+
 ## Constants
 
 ```go
@@ -58,12 +60,73 @@ const (
 
 Server constants reported by device management and the tunnelling interface features.
 
+## Variables
+
+```go
+var (
+	// ErrDecisionEnded is the refusal of a decision that allowed after
+	// an event that ends it: the server closed, or the connection, TCP
+	// connection or secure session the request came in ended while the
+	// decision ran. It matches knx.ErrClosed.
+	ErrDecisionEnded = fmt.Errorf("server: the decision returned after its connection or the server ended: %w", knx.ErrClosed)
+	// ErrDecisionFailed is the refusal of a decision that panicked or
+	// called runtime.Goexit; the error that wraps it names which.
+	ErrDecisionFailed = errors.New("server: the decision did not return normally")
+	// ErrForeignSource is the refusal of a telegram of a secure tunnel
+	// whose source is not the tunnel's individual address.
+	ErrForeignSource = errors.New("server: the telegram's source is not the tunnel's address")
+)
+```
+
+Errors of the server's decision points. Neither is returned by a call: they are the Err of an [Event](#type-event) that reports a refusal.
+
 ## Types
+
+### type ConnectAuthorizer
+
+```go
+type ConnectAuthorizer func(ctx context.Context, req ConnectRequest) error
+```
+
+ConnectAuthorizer decides a CONNECT\_REQUEST (WithConnectAuthorizer): nil allows it, any error refuses it.
+
+### type ConnectRequest
+
+```go
+type ConnectRequest struct {
+	// Kind is the connection the client asks for.
+	Kind ConnectionKind
+	// Remote is where the request came from: the peer of the TCP
+	// connection, or the source of the UDP datagram. It is a network
+	// address, not authenticated; a UDP source can be forged.
+	Remote netip.AddrPort
+	// TCP is set for a request over TCP.
+	TCP bool
+	// Secure is set for a request in an authenticated KNX IP Secure
+	// session. User is then the session's user, verified by the session's
+	// authentication with the user's password key; Session is the
+	// session's identifier. Without Secure both are 0.
+	Secure  bool
+	User    uint8
+	Session uint16
+	// Address is the individual address the client asked for in an
+	// extended CRI, 0 for none. Claimed by the client; the server checks
+	// it against its tunnelling addresses after the decision.
+	Address knx.IndividualAddress
+}
+```
+
+ConnectRequest describes a CONNECT\_REQUEST to a [ConnectAuthorizer](#type-connectauthorizer). It is a description: changing it changes nothing the server does.
 
 ### type Connection
 
 ```go
 type Connection struct {
+	// ID identifies the connection for the life of the Server, unlike
+	// Channel, which a later connection takes again: Event.Conn, and the
+	// argument of CloseConnection.
+	ID       uint64
+	Kind     ConnectionKind
 	Channel  uint8
 	Address  knx.IndividualAddress
 	Control  netip.AddrPort
@@ -72,7 +135,132 @@ type Connection struct {
 }
 ```
 
-Connection describes a tunnelling connection.
+Connection describes a KNXnet/IP connection: tunnelling, busmonitor or device management.
+
+### type ConnectionKind
+
+```go
+type ConnectionKind int
+```
+
+ConnectionKind is the kind of a KNXnet/IP connection.
+
+```go
+const (
+	// KindTunnel is a tunnelling connection on the link layer.
+	KindTunnel ConnectionKind = iota
+	// KindBusmonitor is a tunnelling connection on the busmonitor layer.
+	KindBusmonitor
+	// KindDeviceManagement is a device management connection: local
+	// property access to the server's interface objects.
+	KindDeviceManagement
+)
+```
+
+Kinds of connections.
+
+#### func (ConnectionKind) String
+
+```go
+func (k ConnectionKind) String() string
+```
+
+### type Event
+
+```go
+type Event struct {
+	Kind EventKind
+	// Conn identifies the connection: unique for the life of the Server
+	// and never reused, unlike its Channel, which a later connection
+	// takes again. It is the ID of Connection and the argument of
+	// CloseConnection, 0 for facts from before a connection exists. It
+	// has as many values as connections: not a metric label.
+	Conn           uint64
+	Channel        uint8
+	ConnectionKind ConnectionKind
+	// Session is the identifier of the KNX IP Secure session, 0 outside
+	// one. The server gives a session's identifier to a later session
+	// once it has ended.
+	Session uint16
+	// Remote is the peer of the TCP connection or the source of the UDP
+	// datagram: a network address, not authenticated.
+	Remote netip.AddrPort
+	TCP    bool
+	// Secure and User: as in ConnectRequest and TelegramRequest. For
+	// EventAuthenticationFailed, User is the user the client claimed.
+	Secure bool
+	User   uint8
+	// Status is the status of a refused CONNECT_REQUEST.
+	Status knxnetip.Status
+	// Reason is why a connection ended.
+	Reason Reason
+	// Origin and Frame: the telegram of EventTelegramAllowed and
+	// EventTelegramRefused, a copy of its own.
+	Origin Origin
+	Frame  *cemi.LData
+	Err    error
+}
+```
+
+Event is a security-relevant fact of the server (WithEvents). The fields that do not apply to its Kind are zero.
+
+### type EventKind
+
+```go
+type EventKind int
+```
+
+EventKind is the kind of an [Event](#type-event).
+
+```go
+const (
+	// EventConnected: a connection was opened; the CONNECT_RESPONSE with
+	// E_NO_ERROR was handed to the transport.
+	EventConnected EventKind = iota + 1
+	// EventConnectRefused: a CONNECT_REQUEST was refused. Status is the
+	// status of the CONNECT_RESPONSE sent, 0 when none was sent (the
+	// server closed). Err is the refusal of the ConnectAuthorizer
+	// (ErrDecisionFailed, ErrDecisionEnded or its own error), nil when
+	// the server refused on its own (Status says why).
+	EventConnectRefused
+	// EventDisconnected: a connection ended; Reason says why, Err is the
+	// cause where there is one. The connection is removed: frames on its
+	// channel are no longer taken.
+	EventDisconnected
+	// EventAuthenticated: a KNX IP Secure session authenticated User.
+	EventAuthenticated
+	// EventAuthenticationFailed: a SESSION_AUTHENTICATE did not verify;
+	// User is the user it claimed. The session stays unauthenticated.
+	EventAuthenticationFailed
+	// EventSessionRefused: a SESSION_REQUEST over UDP was not answered
+	// because every session was taken by an authenticated one.
+	EventSessionRefused
+	// EventSessionEnded: a KNX IP Secure session ended, with its TCP
+	// connection or, over UDP, by the client, a timeout or a newer
+	// session that replaced it before it authenticated. Err says why.
+	EventSessionEnded
+	// EventTCPRefused: a TCP connection was closed as soon as it was
+	// accepted, because every TCP slot was taken.
+	EventTCPRefused
+	// EventTelegramAllowed: the TelegramAuthorizer allowed a telegram;
+	// it is distributed next. Reported only with a TelegramAuthorizer.
+	EventTelegramAllowed
+	// EventTelegramRefused: a telegram was refused and not distributed:
+	// by the TelegramAuthorizer (Err is its refusal, ErrDecisionFailed or
+	// ErrDecisionEnded) or, on a secure tunnel, because its source was
+	// not the tunnel's address (ErrForeignSource). A tunnel's client gets
+	// a negative L_Data.con; a routing indication is discarded.
+	EventTelegramRefused
+)
+```
+
+Kinds of events.
+
+#### func (EventKind) String
+
+```go
+func (k EventKind) String() string
+```
 
 ### type Option
 
@@ -90,6 +278,16 @@ func WithConcurrentBusmonitor(on bool) Option
 
 WithConcurrentBusmonitor lets busmonitor connections coexist with link layer tunnelling connections. By default they exclude each other, as on a KNX interface: while a busmonitor connection is open, tunnelling connections are refused (E\_NO\_MORE\_CONNECTIONS), and the other way round. Several busmonitor connections are always allowed. A simulator that monitors the telegrams of its own clients needs this option.
 
+#### func WithConnectAuthorizer
+
+```go
+func WithConnectAuthorizer(a ConnectAuthorizer) Option
+```
+
+WithConnectAuthorizer sets a decision point for every CONNECT\_REQUEST (tunnelling, busmonitor and device management, over UDP and TCP, in a secure session or not). The server asks it after its own checks (the protocol of the endpoints, the connection type and layer, on a secure server the authenticated session and the management user) and before it takes a channel and an address; it can only refuse what those allow. nil allows; an error refuses with a CONNECT\_RESPONSE whose status is the one a \*knxnetip.StatusError in the error carries (any but E\_NO\_ERROR), else E\_AUTHORISATION\_ERROR. A decision that panics or calls runtime.Goexit refuses (ErrDecisionFailed), and so does one that allows after the server closed or after the TCP connection or secure session of the request ended (ErrDecisionEnded). Each refusal is an EventConnectRefused.
+
+It runs on the goroutine that read the request, with no lock held: over UDP the server's one read loop, which every UDP client, search and description request waits for meanwhile; over TCP the connection's own. ctx is cancelled when the server closes and, over TCP, when the TCP connection closes; it has no deadline. While it runs, the request holds nothing of the server but, over TCP, its TCP slot. What it allows is the connection, for its life: the server does not ask again. The grant ends with the connection (EventDisconnected); CloseConnection ends it. A decision that calls Close refuses: Close waits for it (call Close from another goroutine).
+
 #### func WithConnectionAliveTime
 
 ```go
@@ -105,6 +303,14 @@ func WithDiscovery(on bool) Option
 ```
 
 WithDiscovery sets whether the server joins the multicast group and answers search requests sent to it (default true). Unicast searches and description requests are always answered.
+
+#### func WithEvents
+
+```go
+func WithEvents(f func(Event)) Option
+```
+
+WithEvents sets a hook for the server's security-relevant facts (Event): connections opened, refused and ended, the authentication of secure sessions, sessions and TCP connections refused at a limit, and the decisions of the decision points. f is called synchronously on the goroutine that established the fact, with no lock held, in the order of the facts of that goroutine: the read loop (UDP), a TCP connection's goroutine, the janitor (timeouts), a connection's sender, or the caller of Close and CloseConnection. f must return at once: what that goroutine serves waits for it, and over UDP that is every UDP client. An application that forwards events elsewhere owns the queue and its bound. f gets a copy: what it changes changes nothing. An f that does not return normally is stopped there and logged at error level, and the server goes on as if it had returned.
 
 #### func WithIndividualAddress
 
@@ -152,7 +358,7 @@ WithMAC sets the MAC address announced in DEVICE\_INFO.
 func WithMetrics(m knx.Metrics) Option
 ```
 
-WithMetrics sets the metrics callbacks.
+WithMetrics sets the metrics callbacks. A method that panics is recovered and logged at error level; the server goes on as if it had returned.
 
 #### func WithMulticastGroup
 
@@ -286,6 +492,16 @@ func WithTCP(on bool) Option
 
 WithTCP sets whether the server also accepts KNXnet/IP over TCP on the same port (default true): core v2 and tunnelling v2 with the tunnelling feature services.
 
+#### func WithTelegramAuthorizer
+
+```go
+func WithTelegramAuthorizer(a TelegramAuthorizer) Option
+```
+
+WithTelegramAuthorizer sets a decision point for every telegram that reaches the virtual network from outside: each L\_Data.req a tunnelling client sends, and with routing each routing indication from the multicast group. The server asks it after its own checks (sequence number, frame format, on a secure tunnel the source address) and before the telegram reaches anything: the other clients, the virtual devices, Subscribe, the remote management of the server's own device and the multicast group. The virtual devices' flags apply after it; it can only refuse. nil allows; an error refuses: the tunnel's client gets a negative L\_Data.con, a routing indication is discarded. A decision that panics or calls runtime.Goexit refuses (ErrDecisionFailed), and so does one that allows after the server closed or, for a tunnel, after the connection ended (ErrDecisionEnded). Each decision is an EventTelegramAllowed or EventTelegramRefused. Telegrams of the server itself (Send, GroupWrite, Transmit) and of its devices are not asked.
+
+It runs on the goroutine that read the frame, with no lock held: over UDP the server's one read loop, which every UDP client, search, description and routing indication waits for meanwhile; over TCP the connection's own. ctx is cancelled when the server closes and, for a tunnel, when the connection ends; it has no deadline. While it runs, the connection keeps its channel and address, the request has been acknowledged (TUNNELLING\_ACK over UDP), and the client waits for the L\_Data.con. It grants one telegram. A decision that calls Close refuses: Close waits for it (call Close from another goroutine).
+
 #### func WithToolKey
 
 ```go
@@ -325,6 +541,44 @@ const (
 
 Origins of telegrams.
 
+### type Reason
+
+```go
+type Reason int
+```
+
+Reason is why a connection ended (EventDisconnected).
+
+```go
+const (
+	// ReasonClientDisconnect: the client sent DISCONNECT_REQUEST.
+	ReasonClientDisconnect Reason = iota + 1
+	// ReasonClose: Server.Close.
+	ReasonClose
+	// ReasonCloseConnection: Server.CloseConnection.
+	ReasonCloseConnection
+	// ReasonHeartbeat: no CONNECTIONSTATE_REQUEST for the alive time.
+	ReasonHeartbeat
+	// ReasonNoAck: a request to the client was not acknowledged twice.
+	ReasonNoAck
+	// ReasonTransportClosed: its TCP connection closed, or the KNX IP
+	// Secure session over UDP it was opened in ended.
+	ReasonTransportClosed
+	// ReasonReplaced: a CONNECT_REQUEST from the same endpoints started
+	// a new connection on the channel (a client that reconnects without
+	// DISCONNECT_REQUEST).
+	ReasonReplaced
+)
+```
+
+Reasons a connection ends.
+
+#### func (Reason) String
+
+```go
+func (r Reason) String() string
+```
+
 ### type SecureUser
 
 ```go
@@ -355,6 +609,11 @@ type Server struct {
 
 	// secure routing
 	// closed when its synchronisation has ended
+
+	// ctx is cancelled by Close: the context of the decisions.
+
+	// the last connection identifier given; s.mu
+	// metrics are configured: build the per-frame arguments
 
 }
 ```
@@ -392,6 +651,14 @@ func (s *Server) Close() error
 ```
 
 Close disconnects every client, stops the goroutines and closes the sockets.
+
+#### func (Server) CloseConnection
+
+```go
+func (s *Server) CloseConnection(id uint64) error
+```
+
+CloseConnection ends the connection with identifier id (Connection.ID, Event.Conn): the server removes it, reports it (EventDisconnected, ReasonCloseConnection; Metrics.OnDisconnect with a nil error) and sends the client a DISCONNECT\_REQUEST. It is how an application ends what its ConnectAuthorizer granted. A connection that is not open, or ended before, is an error matching knx.ErrClosed. A TelegramAuthorizer running for the connection when it ends refuses (ErrDecisionEnded).
 
 #### func (Server) Connections
 
@@ -441,7 +708,7 @@ func (s *Server) Subscribe(f func(Telegram)) (cancel func())
 
 Subscribe calls f, synchronously, for every telegram on the virtual network; it must not block. The returned function removes it.
 
-f runs on the goroutine that distributes the telegram: a reader of the server, its janitor, or the caller of Send, GroupWrite or Transmit. It may call the server's methods, the returned function included, but not Close: Close waits for the goroutine f runs on, so call it from another goroutine. Several goroutines may call f at the same time. An f that does not return normally is stopped there and logged at error level with its stack; the telegram is distributed as if f had returned.
+f is called from the goroutine that distributes the telegram, which waits for it: a reader of the server, its janitor, or the caller of Send, GroupWrite or Transmit. It may call the server's methods, the returned function included, but not Close: Close waits for that goroutine, so call it from another goroutine. Several goroutines may call f at the same time. An f that does not return normally (a panic, runtime.Goexit) is stopped there and logged at error level with its stack; the telegram is distributed as if f had returned.
 
 #### func (Server) Transmit
 
@@ -463,3 +730,41 @@ type Telegram struct {
 ```
 
 Telegram is a telegram on the server's virtual network. Each Subscribe callback gets its own copy of the frame: what it changes reaches neither the network nor the other callbacks.
+
+### type TelegramAuthorizer
+
+```go
+type TelegramAuthorizer func(ctx context.Context, req TelegramRequest) error
+```
+
+TelegramAuthorizer decides a telegram before it reaches the virtual network (WithTelegramAuthorizer): nil allows it, any error refuses it.
+
+### type TelegramRequest
+
+```go
+type TelegramRequest struct {
+	// Origin is FromTunnel (a tunnelling client sent it) or FromRouting
+	// (a routing indication from the multicast group).
+	Origin Origin
+	// Conn and Channel identify the tunnelling connection (FromTunnel);
+	// both are 0 for routing.
+	Conn    uint64
+	Channel uint8
+	// Remote is the peer of the TCP connection or the source of the UDP
+	// datagram: a network address, not authenticated.
+	Remote netip.AddrPort
+	// Secure is set for a telegram that came over KNX IP Secure: in an
+	// authenticated session (User is its verified user) or, for routing,
+	// in a SECURE_WRAPPER authenticated with the backbone key (User 0).
+	Secure bool
+	User   uint8
+	// Frame is a copy of the telegram (L_Data.req from a tunnel,
+	// L_Data.ind from routing), with the values it writes. Its source is
+	// claimed by the sender, except on a secure tunnel, where the server
+	// has checked that it is the tunnel's address; a zero source of a
+	// tunnel is already replaced by the tunnel's address.
+	Frame *cemi.LData
+}
+```
+
+TelegramRequest describes a telegram to a [TelegramAuthorizer](#type-telegramauthorizer). It is a description: changing it, its Frame included, changes nothing the server does.

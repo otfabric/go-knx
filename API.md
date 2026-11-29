@@ -23,8 +23,24 @@ Every exported package, its main types, and how to construct, use and close them
 
 | Package | Construct | Use | Close |
 |---|---|---|---|
-| `server` | `New(opts...)` returns a `*Server` | `Start(ctx)` or `Serve(ctx)`; answers discovery and description, accepts tunnels | `Server.Close` |
+| `server` | `New(opts...)` returns a `*Server` | `Start(ctx)` or `Serve(ctx)`; answers discovery and description, accepts tunnels; `Connections` (each with its `ID` and `Kind`), `CloseConnection(id)` ends one | `Server.Close` |
 | `mgmt` | a `Responder` struct literal | device side of remote device management: `Handle(frame)` returns the answers; the application implements `Properties` and `Describer` | nothing to close |
+
+### Decision points and events of the server
+
+| Option | Signature | Asked for | Refusal |
+|---|---|---|---|
+| `WithConnectAuthorizer(a)` | `ConnectAuthorizer func(ctx context.Context, req ConnectRequest) error` | every CONNECT_REQUEST, after the server's own checks, before a channel is taken | CONNECT_RESPONSE with the status of a `*knxnetip.StatusError` in the error, else E_AUTHORISATION_ERROR |
+| `WithTelegramAuthorizer(a)` | `TelegramAuthorizer func(ctx context.Context, req TelegramRequest) error` | every L_Data.req of a tunnel and every routing indication, before the virtual network | negative L_Data.con; a routing indication is discarded |
+| `WithEvents(f)` | `func(Event)` | the security-relevant facts: `EventConnected`, `EventConnectRefused`, `EventDisconnected` (with a `Reason`), `EventAuthenticated`, `EventAuthenticationFailed`, `EventSessionRefused`, `EventSessionEnded`, `EventTCPRefused`, `EventTelegramAllowed`, `EventTelegramRefused` | — |
+
+nil allows. A decision that panics, calls `runtime.Goexit`
+(`ErrDecisionFailed`) or allows after the server closed or its connection
+ended (`ErrDecisionEnded`) refuses. Both run on the goroutine that read
+the frame, which for UDP is the server's one read loop: return quickly.
+Where each runs, what it holds, its context and what it grants:
+[SECURITY.md](SECURITY.md#decision-points); the events:
+[OBSERVABILITY.md](OBSERVABILITY.md#events).
 
 ## Discovery and management
 

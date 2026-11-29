@@ -3,6 +3,7 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/netip"
@@ -19,31 +20,23 @@ type ack struct {
 	status knxnetip.Status
 }
 
-// connKind is the kind of a connection.
-type connKind int
-
-const (
-	kindTunnel     connKind = iota // tunnelling, link layer
-	kindBusmonitor                 // tunnelling, busmonitor layer
-	kindDevMgmt                    // device management
-)
-
-func (k connKind) String() string {
-	switch k {
-	case kindBusmonitor:
-		return "busmonitor"
-	case kindDevMgmt:
-		return "device management"
-	default:
-		return "tunnel"
-	}
-}
-
 // peer is the sender of a frame: a UDP endpoint, or a TCP connection.
 type peer struct {
 	addr netip.AddrPort
 	tcp  *tcpConn
 	us   *udpSession // a secure session over UDP
+}
+
+// session returns the identifier of the peer's secure session, 0 for
+// none.
+func (p peer) session() uint16 {
+	switch {
+	case p.tcp != nil:
+		return p.tcp.ss.id()
+	case p.us != nil:
+		return p.us.id
+	}
+	return 0
 }
 
 // out is an item of a connection's send queue: a cEMI frame, or a
@@ -57,13 +50,22 @@ type out struct {
 // busmonitor) or device management, over UDP or TCP.
 type tconn struct {
 	s       *Server
-	kind    connKind
+	kind    ConnectionKind
+	id      uint64 // unique for the life of the server (Connection.ID)
 	channel uint8
 	addr    knx.IndividualAddress
 	ctrl    netip.AddrPort
 	data    netip.AddrPort
-	tcp     *tcpConn    // nil over UDP
-	us      *udpSession // the secure session over UDP, if any
+	remote  netip.AddrPort // where the CONNECT_REQUEST came from
+	tcp     *tcpConn       // nil over UDP
+	us      *udpSession    // the secure session over UDP, if any
+	secure  bool           // opened in an authenticated secure session
+	user    uint8          // its user
+
+	// ctx is cancelled when the connection ends (end): the context of
+	// the decisions about its telegrams.
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	mu       sync.Mutex
 	rxSeq    uint8
@@ -75,6 +77,15 @@ type tconn struct {
 	ackCh     chan ack
 	done      chan struct{}
 	closeOnce sync.Once
+}
+
+// end marks the connection as ended: its sender stops and the decisions
+// about its telegrams see it ended.
+func (c *tconn) end() {
+	c.closeOnce.Do(func() {
+		close(c.done)
+		c.cancel()
+	})
 }
 
 // from accepts frames from the client: its TCP connection, or over UDP
@@ -151,9 +162,8 @@ func (c *tconn) accept(p peer, seq uint8, ackType knxnetip.ServiceType) bool {
 	}
 	c.lastSeen = time.Now()
 	c.mu.Unlock()
-	fa := net.UDPAddrFromAddrPort(p.addr)
 	if !deliver && !ackIt {
-		c.s.o.metrics.OnDropped(fa, "sequence")
+		c.s.o.metrics.OnDropped(net.UDPAddrFromAddrPort(p.addr), "sequence")
 		return false
 	}
 	if ackIt {
@@ -164,7 +174,7 @@ func (c *tconn) accept(p peer, seq uint8, ackType knxnetip.ServiceType) bool {
 		}
 	}
 	if !deliver {
-		c.s.o.metrics.OnDropped(fa, "duplicate")
+		c.s.o.metrics.OnDropped(net.UDPAddrFromAddrPort(p.addr), "duplicate")
 	}
 	return deliver
 }
@@ -174,7 +184,7 @@ func (c *tconn) onRequest(p peer, m *knxnetip.TunnellingRequest) {
 	if !c.accept(p, m.Seq, knxnetip.TunnellingAckType) {
 		return
 	}
-	if c.kind != kindTunnel {
+	if c.kind != KindTunnel {
 		// A busmonitor connection is receive only.
 		c.s.o.logger.Debugf("server: channel %d (%s): ignore a tunnelling request", c.channel, c.kind)
 		return
@@ -195,12 +205,15 @@ func (c *tconn) onRequest(p peer, m *knxnetip.TunnellingRequest) {
 		// A secure tunnel sends with its own (bound) address only.
 		c.s.o.metrics.OnDropped(net.UDPAddrFromAddrPort(p.addr), "source_address")
 		c.s.o.logger.Debugf("server: channel %d: drop a telegram with source %s (tunnel address %s)", c.channel, ld.Source, c.addr)
-		con := ld.Clone()
-		con.MsgCode = cemi.LDataCon
-		con.Ctrl1 |= cemi.Ctrl1ConfirmError
-		if b, err := cemi.Marshal(con); err == nil {
-			c.enqueue(out{cemi: b})
-		}
+		e := c.s.connEvent(EventTelegramRefused, c)
+		e.Remote, e.Origin, e.Frame, e.Err = p.addr, FromTunnel, ld.Clone(), ErrForeignSource
+		c.s.emit(e)
+		c.confirm(ld, false)
+		return
+	}
+	if err := c.s.authorizeTelegram(c, p, FromTunnel, ld); err != nil {
+		c.s.o.logger.Debugf("server: channel %d: telegram to %04X refused: %v", c.channel, ld.Destination, err)
+		c.confirm(ld, false)
 		return
 	}
 	// Deliver first, then confirm: an L_Data.con says the telegram is on
@@ -208,8 +221,19 @@ func (c *tconn) onRequest(p peer, m *knxnetip.TunnellingRequest) {
 	// sent.
 	con := ld.Clone()
 	c.s.distribute(Telegram{Origin: FromTunnel, Channel: c.channel, Frame: ld}, c)
+	c.confirm(con, true)
+}
+
+// confirm turns con, the client's telegram, into its L_Data.con and
+// queues it: positive when the telegram is on the network, negative when
+// it was refused. con is changed: pass a frame nothing else holds.
+func (c *tconn) confirm(con *cemi.LData, ok bool) {
 	con.MsgCode = cemi.LDataCon
-	con.Ctrl1 &^= cemi.Ctrl1ConfirmError
+	if ok {
+		con.Ctrl1 &^= cemi.Ctrl1ConfirmError
+	} else {
+		con.Ctrl1 |= cemi.Ctrl1ConfirmError
+	}
 	if b, err := cemi.Marshal(con); err == nil {
 		c.enqueue(out{cemi: b})
 	}
@@ -321,7 +345,7 @@ func (c *tconn) sender() {
 		case o.feature != nil:
 			o.feature.Seq = seq
 			req = o.feature
-		case c.kind == kindDevMgmt:
+		case c.kind == KindDeviceManagement:
 			req = &knxnetip.DeviceConfigurationRequest{Channel: c.channel, Seq: seq, CEMI: o.cemi}
 		default:
 			req = &knxnetip.TunnellingRequest{Channel: c.channel, Seq: seq, CEMI: o.cemi}
@@ -357,7 +381,7 @@ func (c *tconn) sender() {
 			t.Stop()
 		}
 		if !acked {
-			c.s.disconnect(c, true, fmt.Errorf("%w: no acknowledgement for sequence %d", knx.ErrConnectionLost, seq))
+			c.s.disconnect(c, true, ReasonNoAck, fmt.Errorf("%w: no acknowledgement for sequence %d", knx.ErrConnectionLost, seq))
 			return
 		}
 		c.mu.Lock()
