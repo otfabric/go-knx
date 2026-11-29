@@ -8,8 +8,8 @@ package dpt
 const (
 	masterDataURL     = "https://update.knx.org/data/XML/project-23/knx_master.xml"
 	masterDataSchema  = 23
-	masterDataVersion = 327
-	masterDataSHA256  = "3dc9971115358f6ec8435515b39cbe1d74a91386c8a039663ca7cd6e734db0ca"
+	masterDataVersion = 330
+	masterDataSHA256  = "62ee8f3fa5e2dac588369158062389773d57bc6fe7c04059e95e38551867770d"
 )
 
 // masterSubtypes are the datapoint subtypes of the master data, by identifier.

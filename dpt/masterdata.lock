@@ -3,5 +3,5 @@
 # and refuses any other. The XML is not kept in the repository.
 url https://update.knx.org/data/XML/project-23/knx_master.xml
 schema 23
-version 327
-sha256 3dc9971115358f6ec8435515b39cbe1d74a91386c8a039663ca7cd6e734db0ca
+version 330
+sha256 62ee8f3fa5e2dac588369158062389773d57bc6fe7c04059e95e38551867770d
