@@ -371,9 +371,9 @@ func connectStatus(err error) knxnetip.Status {
 }
 
 // authorizeConnect asks the ConnectAuthorizer, if any; nil allows. A
-// decision that allows after the server closed, or after the TCP
-// connection or secure session of p ended, refuses with
-// ErrDecisionEnded.
+// decision that allows after the TCP connection of p ended refuses with
+// ErrDecisionEnded; onConnect checks for the server's close and the end
+// of a secure session over UDP under s.mu, where it adds the connection.
 func (s *Server) authorizeConnect(p peer, req ConnectRequest) error {
 	a := s.o.connectAuth
 	if a == nil {
@@ -386,24 +386,11 @@ func (s *Server) authorizeConnect(p peer, req ConnectRequest) error {
 	if err := s.decide("server.ConnectAuthorizer", func() error { return a(ctx, req) }); err != nil {
 		return err
 	}
-	if s.ctx.Err() != nil || !s.peerAlive(p) {
+	if p.tcp != nil && p.tcp.ctx.Err() != nil {
+		// The TCP connection's context ends with the server's too.
 		return ErrDecisionEnded
 	}
 	return nil
-}
-
-// peerAlive reports whether the TCP connection or secure session over
-// UDP of p is still open.
-func (s *Server) peerAlive(p peer) bool {
-	switch {
-	case p.tcp != nil:
-		return p.tcp.ctx.Err() == nil
-	case p.us != nil:
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		return s.usessions[p.us.id] == p.us
-	}
-	return true
 }
 
 // authorizeTelegram asks the TelegramAuthorizer, if any, about f from p
@@ -466,10 +453,8 @@ func (s *Server) CloseConnection(id uint64) error {
 		}
 	}
 	s.mu.Unlock()
-	if c == nil || id == 0 {
-		return fmt.Errorf("server: connection %d: %w", id, knx.ErrClosed)
-	}
-	if !s.disconnect(c, true, ReasonCloseConnection, nil) {
+	// disconnect refuses a connection that ended since it was found.
+	if c == nil || !s.disconnect(c, true, ReasonCloseConnection, nil) {
 		return fmt.Errorf("server: connection %d: %w", id, knx.ErrClosed)
 	}
 	return nil

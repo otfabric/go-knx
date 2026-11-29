@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -187,10 +188,15 @@ func TestConnectAuthorizerInput(t *testing.T) {
 		t.Fatalf("request %+v", req)
 	}
 	// Over TCP.
-	dialTunnel(t, s, tunnel.WithTCP())
+	c := dialTunnel(t, s, tunnel.WithTCP())
 	if req := recv(t, reqs, "the request"); !req.TCP || req.Kind != server.KindTunnel || !req.Remote.Addr().IsLoopback() {
 		t.Fatalf("request %+v", req)
 	}
+	// A telegram reaches the tunnel, not the device management
+	// connection.
+	groupWrite(t, c, 1)
+	fakeknx.Expect[*knxnetip.TunnellingRequest](r.p, wait)
+	fakeknx.ExpectNone[*knxnetip.TunnellingRequest](r3.p, 200*time.Millisecond)
 }
 
 // TestConnectAuthorizerFailureRefuses: a decision that panics or calls
@@ -737,6 +743,85 @@ func TestKindsAndReasonsHaveNames(t *testing.T) {
 	for _, s := range []string{server.EventKind(0).String(), server.Reason(0).String(), server.ConnectionKind(9).String()} {
 		if names[s] || s == "" {
 			t.Errorf("unknown value named %q", s)
+		}
+	}
+}
+
+// TestConnectAuthorizerSecureSession: a connect in a secure session over
+// UDP is decided with the session's user, and opens when allowed.
+func TestConnectAuthorizerSecureSession(t *testing.T) {
+	leak.Check(t)
+	reqs := make(chan server.ConnectRequest, 2)
+	s, _ := start(t, secureOptions(), server.WithConnectAuthorizer(func(_ context.Context, r server.ConnectRequest) error {
+		reqs <- r
+		return nil
+	}))
+	cred, _ := secure.NewCredentials(2, "pw2", "dev")
+	c := dialTunnel(t, s, tunnel.WithSecure(cred), tunnel.WithUDP())
+	r := recv(t, reqs, "the decision")
+	if r.TCP || !r.Secure || r.User != 2 || r.Session == 0 || r.Kind != server.KindTunnel {
+		t.Fatalf("request %+v", r)
+	}
+	if c.IndividualAddress() != slot2 {
+		t.Fatalf("tunnel address %s", c.IndividualAddress())
+	}
+}
+
+// TestTelegramAuthorizerSecureRouting: an indication that arrived in a
+// secure routing wrapper is decided as secured.
+func TestTelegramAuthorizerSecureRouting(t *testing.T) {
+	key := secure.Key{1, 2, 3}
+	reqs := make(chan server.TelegramRequest, 4)
+	s, _, _, local := startRouter(t, server.WithSecureRouting(key, 100*time.Millisecond), server.WithTelegramAuthorizer(func(_ context.Context, req server.TelegramRequest) error {
+		reqs <- req
+		return nil
+	}))
+	c := dialTunnel(t, s)
+	recv(t, s.TimerSynchronized(), "the end of the timer synchronisation")
+	p := fakeknx.Listen(t)
+	plain, _ := knxnetip.Marshal(&knxnetip.RoutingIndication{CEMI: indication(5, 6)})
+	w, _ := secure.Seal(key, 0, 1<<40, [6]byte{0, 0xfa, 1}, 1, plain)
+	p.Send(local, w)
+	for {
+		req := recv(t, reqs, "the decision")
+		if req.Origin != server.FromRouting {
+			continue // the tunnel's own telegrams, if any
+		}
+		if !req.Secure || lastOctet(req.Frame) != 5 {
+			t.Fatalf("request %+v", req)
+		}
+		break
+	}
+	if f := receive(t, c); lastOctet(f) != 5 {
+		t.Fatalf("secured indication: %v", f)
+	}
+}
+
+// TestSessionEndedCauseTCP: a secure session over TCP that has not
+// authenticated, replaced by a new connection at the limit, is reported
+// as ended with the replacement as its cause.
+func TestSessionEndedCauseTCP(t *testing.T) {
+	warmKeys()
+	ev := newEvents()
+	s, _ := start(t, secureOptions(), server.WithEvents(ev.hook))
+	for range 6 {
+		r := dialTCPRaw(t, s)
+		kp, _ := secure.NewKeyPair()
+		r.sendMsg(&knxnetip.SessionRequest{Control: knxnetip.TCPHPAI(), PublicKey: kp.Public})
+		if _, err := r.next(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := secureDial(t, s, false); err != nil {
+		t.Fatalf("secure TCP dial with the connections taken: %v", err)
+	}
+	for {
+		e := ev.wait(t, server.EventSessionEnded)
+		if !e.TCP || e.Session == 0 || e.Err == nil {
+			t.Fatalf("event %+v", e)
+		}
+		if strings.Contains(e.Err.Error(), "replaced") {
+			break
 		}
 	}
 }

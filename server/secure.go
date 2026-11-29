@@ -209,39 +209,40 @@ func (s *Server) handleUDPSecure(from netip.AddrPort, m knxnetip.Message) bool {
 			s.o.metrics.OnDropped(fa, "no_security")
 			return true
 		}
-		// Check for room before the key agreement, and again after it.
-		s.mu.Lock()
-		room, _ := s.sessionRoomLocked(false)
-		s.mu.Unlock()
-		if !room {
-			s.o.logger.Warnf("server: refuse secure session of %s: too many sessions", from)
-			s.emit(Event{Kind: EventSessionRefused, Remote: from})
+		// Check for room before the key agreement, and again after it,
+		// when the session is added (evicting one if it must).
+		us := &udpSession{ctrl: reply(m.Control, from)}
+		admit := func(add bool) (evicted *udpSession, room bool) {
+			s.mu.Lock()
+			room, evicted = s.sessionRoomLocked(add)
+			if room && add {
+				s.usessions[us.id] = us
+			}
+			s.mu.Unlock()
+			if !room {
+				s.o.logger.Warnf("server: refuse secure session of %s: too many sessions", from)
+				s.emit(Event{Kind: EventSessionRefused, Remote: from})
+			}
+			return evicted, room
+		}
+		if _, room := admit(false); !room {
 			return true
 		}
-		us := &udpSession{ctrl: reply(m.Control, from)}
 		resp, err := s.start(&us.ss, m)
 		if err != nil {
 			s.o.logger.Debugf("server: %s: session request: %v", from, err)
 			return true
 		}
 		us.id = resp.SessionID
-		s.mu.Lock()
-		room, evicted := s.sessionRoomLocked(true)
-		if room {
-			s.usessions[us.id] = us
-		}
-		s.mu.Unlock()
+		evicted, room := admit(true)
 		if evicted != nil {
 			s.o.metrics.OnDropped(net.UDPAddrFromAddrPort(evicted.ctrl), "session_replaced")
 			s.o.logger.Debugf("server: secure session %d of %s replaced: not authenticated", evicted.id, evicted.ctrl)
 			s.emit(Event{Kind: EventSessionEnded, Session: evicted.id, Remote: evicted.ctrl, Err: errReplaced})
 		}
-		if !room {
-			s.o.logger.Warnf("server: refuse secure session of %s: too many sessions", from)
-			s.emit(Event{Kind: EventSessionRefused, Remote: from})
-			return true
+		if room {
+			s.write(us.ctrl, resp)
 		}
-		s.write(us.ctrl, resp)
 		return true
 	case *knxnetip.TimerNotify:
 		if s.rtimer != nil && !s.rtimer.HandleNotify(m) {
