@@ -148,18 +148,15 @@ have none:
   not decode (`OnDecodeError`) carry an address, not a connection
   identifier. The server reports no stage after an answer was handed to
   the transport: not that it was written, nor that the peer received it.
-- **runtime.Goexit in a `knx.Metrics` method or a `knx.Logger`** ends the
-  goroutine of the library that called it: their methods run on that
-  goroutine, without the goroutine of their own that the other callbacks
-  get. A server calls them on its reporter, which it replaces when that
-  happens. The client's reader, the tunnel's goroutines, a routing link
-  and discovery do not replace theirs. A panic in either is recovered
-  (for the logger, the entry is dropped).
-- **A `knx.Metrics` or `knx.Logger` method that blocks holds the goroutine
-  that calls it.** On a server that is the reporter, which holds the
-  reports after it (and drops them past 1024, counted), not the clients;
-  elsewhere the client's reader, a tunnel's or a routing link's
-  goroutine.
+- **A callback that blocks holds its own queue.** The reports after a
+  blocked `knx.Logger` or `knx.Metrics` method wait on the reporter and
+  are dropped past 1024, counted; the telegrams after a blocked
+  `OnTelegram` callback, the state changes after a blocked state handler
+  and the events after a blocked event hook likewise, past their queues.
+  No protocol goroutine waits. `Close` abandons a blocked callback after
+  one second: the library cannot end it, and it runs on until it
+  returns (`Stats().Abandoned`). discovery calls the logger on the
+  goroutine of `Search` or `Describe`.
 - **A source is a network address.** The server's shares of its connect
   decisions and telegram lanes count by source (an IPv4 address, or an
   IPv6 /64). A UDP source can be forged: a peer that forges many sources
@@ -172,7 +169,8 @@ have none:
   `TelegramAuthorizer` over UDP holds its lane (the telegrams of its
   connection or routing sender) and its place among the 16; over TCP
   either holds its connection. Its deadline refuses what it decides late,
-  but the server cannot end the callback.
+  but the server cannot end the callback; `Close` abandons it after one
+  second.
 
 Decisions where public sources leave a choice (rounding ties, timer start,
 NAT endpoints) are listed under "Deviations and decisions" in

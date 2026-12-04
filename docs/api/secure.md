@@ -24,6 +24,12 @@ const MaxSequence = 1<<48 - 1
 
 MaxSequence is the largest 48-bit sequence number or timer value.
 
+```go
+const StopWait = time.Second
+```
+
+StopWait bounds how long Stop waits for a notify being sent.
+
 ## Functions
 
 ### func AuthenticateMAC
@@ -260,6 +266,8 @@ type RoutingTimer struct {
 	// timer value minus local milliseconds
 
 	// notifies being sent from the notify timer
+	// closed when sending drops to 0 while Stop waits
+	// Stop stopped waiting for a notify being sent
 	// last value returned by Next
 
 }
@@ -274,6 +282,14 @@ func NewRoutingTimer(key Key, serial [6]byte, latency time.Duration, send func(*
 ```
 
 NewRoutingTimer returns a timer for the backbone key. serial is the KNX serial number of this router; latency is the latency tolerance of the backbone (keyring attribute Latency), 0 for DefaultLatency.
+
+#### func (RoutingTimer) Abandoned
+
+```go
+func (r *RoutingTimer) Abandoned() int
+```
+
+Abandoned returns how many calls of the send function Stop stopped waiting for that have not returned yet.
 
 #### func (RoutingTimer) Accept
 
@@ -321,7 +337,7 @@ Next returns the timer value for an outgoing SECURE\_WRAPPER. Values strictly in
 func (r *RoutingTimer) Stop()
 ```
 
-Stop stops the notify timer and waits for a notify the timer is sending: once it returns, the timer does not call the send function again. It must not be called from the send function.
+Stop stops the notify timer and waits for a notify the timer is sending, at most StopWait: once it returns, the timer does not call the send function again. A send function that has not returned by then is abandoned (Abandoned); a send function that calls Stop waits that long.
 
 #### func (RoutingTimer) String
 

@@ -20,6 +20,7 @@ import (
 	"net"
 	"reflect"
 	"runtime/debug"
+	"sync"
 
 	"github.com/otfabric/go-knx"
 )
@@ -52,24 +53,83 @@ func (f *Failure) Error() string {
 // caller (a reader, an accept loop) would end with it. Run does not log:
 // the caller gives the Failure to Report once it holds no lock.
 func Run(name string, fn func()) *Failure {
+	fail, _ := RunUntil(name, nil, nil, fn)
+	return fail
+}
+
+// Calls counts the calls of application code that a component stopped
+// waiting for (RunUntil) and that have not returned yet: the execution it
+// abandoned. The zero value is ready to use.
+type Calls struct {
+	mu        sync.Mutex
+	abandoned int
+}
+
+// Abandoned returns how many calls were abandoned and still run.
+func (c *Calls) Abandoned() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.abandoned
+}
+
+// call is one call of RunUntil; Calls.mu guards it.
+type call struct{ abandoned, finished bool }
+
+// RunUntil is Run, except that it stops waiting for fn when stop is
+// closed: fn is then abandoned. It goes on on its goroutine, counted in
+// calls until it returns, and what it does after it is the caller's no
+// more: RunUntil returns abandoned true and no Failure. When stop is
+// closed already fn is not called and RunUntil returns abandoned true.
+// A nil stop waits for fn; a nil calls counts nothing.
+func RunUntil(name string, stop <-chan struct{}, calls *Calls, fn func()) (fail *Failure, abandoned bool) {
+	select {
+	case <-stop:
+		return nil, true
+	default:
+	}
+	if calls == nil {
+		calls = &Calls{}
+	}
+	st := &call{}
 	done := make(chan *Failure, 1)
 	go func() {
 		returned := false
 		defer func() {
+			var f *Failure
 			if r := recover(); r != nil {
-				done <- &Failure{Name: name, Value: r, Stack: debug.Stack()}
-				return
+				f = &Failure{Name: name, Value: r, Stack: debug.Stack()}
+			} else if !returned {
+				f = &Failure{Name: name, Value: ErrGoexit, Stack: debug.Stack()}
 			}
-			if !returned {
-				done <- &Failure{Name: name, Value: ErrGoexit, Stack: debug.Stack()}
-				return
+			calls.mu.Lock()
+			st.finished = true
+			if st.abandoned {
+				calls.abandoned--
 			}
-			done <- nil
+			calls.mu.Unlock()
+			done <- f
 		}()
 		fn()
 		returned = true
 	}()
-	return <-done
+	select {
+	case f := <-done:
+		return f, false
+	case <-stop:
+	}
+	calls.mu.Lock()
+	if st.finished {
+		// It returned while the wait ended: its result stands.
+		calls.mu.Unlock()
+		return <-done, false
+	}
+	st.abandoned = true
+	calls.abandoned++
+	calls.mu.Unlock()
+	return nil, true
 }
 
 // Report logs fail through l at error level, with the value the call

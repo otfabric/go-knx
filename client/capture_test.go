@@ -181,7 +181,11 @@ func TestCaptureGroupTelegrams(t *testing.T) {
 		services = map[apdu.APCI]int{}
 		all      = make(chan struct{})
 	)
+	// The replay is paced by the callback: no more telegrams wait for it
+	// than its queue holds (client.OnTelegramQueue), so none is dropped.
+	inFlight := make(chan struct{}, client.OnTelegramQueue/2)
 	c.OnTelegram(func(tg client.Telegram) {
+		<-inFlight
 		mu.Lock()
 		got = append(got, tg)
 		services[tg.Service]++
@@ -192,6 +196,7 @@ func TestCaptureGroupTelegrams(t *testing.T) {
 	})
 	go func() {
 		for _, ld := range frames {
+			inFlight <- struct{}{}
 			link.in <- ld
 		}
 	}()
@@ -206,7 +211,7 @@ func TestCaptureGroupTelegrams(t *testing.T) {
 		ld := frames[i]
 		g, _ := ld.Group()
 		svc, v, err := apdu.ParseGroupValue(ld.TPDU)
-		if err != nil || tg.Source != ld.Source || tg.Group != g || tg.Service != svc || !bytes.Equal(tg.Value.Data, v.Data) || tg.Value.Small != v.Small {
+		if err != nil || tg.LostBefore != 0 || tg.Source != ld.Source || tg.Group != g || tg.Service != svc || !bytes.Equal(tg.Value.Data, v.Data) || tg.Value.Small != v.Small {
 			t.Fatalf("telegram %d: %+v, frame %s", i, tg, ld)
 		}
 	}

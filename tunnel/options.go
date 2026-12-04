@@ -112,9 +112,9 @@ func WithLogger(l knx.Logger) Option {
 	}
 }
 
-// WithMetrics sets the metrics callbacks. A method that panics is
-// recovered and logged at error level; the connection goes on as if it
-// had returned.
+// WithMetrics sets the metrics callbacks, which the Conn calls on its
+// reporter (knx.Metrics). A method that panics is recovered and logged at
+// error level; the connection goes on as if it had returned.
 func WithMetrics(m knx.Metrics) Option {
 	return func(o *options) error {
 		if m == nil {
@@ -301,10 +301,16 @@ func WithReconnect(min, max time.Duration) Option {
 }
 
 // WithStateHandler calls f on every state change, with the error that
-// caused it (nil for a normal change). f must not block or call the Conn.
-// An f that does not return normally (a panic, runtime.Goexit) is stopped
-// there and logged at error level with its stack; the Conn goes on as if
-// it had returned.
+// caused it (nil for a normal change). f runs on a goroutine of the
+// Conn's own, one change after another in order; no goroutine of the
+// tunnel (its reader, its supervisor, a Send) waits for it. The changes
+// wait in a queue of 16; one that finds it full is dropped and counted
+// (Conn.Stats; Conn.State has the current state). Close waits for the
+// changes made before it, the final StateClosed included, at most one
+// second, then abandons f (counted in Conn.Stats). f may call the Conn's
+// methods; Close from f returns after that second. An f that does not
+// return normally (a panic, runtime.Goexit) is stopped there and logged
+// at error level with its stack; the Conn goes on as if it had returned.
 func WithStateHandler(f func(knx.State, error)) Option {
 	return func(o *options) error { o.stateFunc = f; return nil }
 }

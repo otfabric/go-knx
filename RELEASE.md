@@ -5,6 +5,202 @@ it computes the version, tags it and publishes this file's section of
 that version as the release notes. Add the section, headed exactly
 `## vX.Y.Z` and closed by a line `---`, before running it.
 
+## v0.19.0
+
+**Date:** 2026-12-04
+**Previous release:** v0.18.0
+
+## Summary
+
+No goroutine of the library runs the application's code or waits for
+it any more: not the readers of `tunnel.Conn`, `routing.Conn` and
+`client.Client`, not the tunnel's supervisor and send turn, not the
+server's janitor. The logger and the metrics of every type run on a
+reporter of the type's own; `OnTelegram`, the tunnel's state handler and
+the server's event hook on a goroutine of their own behind a bounded
+queue that counts its drops and tells the next call how many it missed.
+`Close` waits for the application's code at most one second, then
+abandons it and counts it (`Stats()`). `mgmt.Responder` calls its
+`Properties` with no lock held. Four advisories are closed (Security).
+A minor release of a v0 module: callbacks change goroutine and timing,
+and `Close` no longer waits without a bound (Breaking). No dependency
+changes; the policy pin stays at 1.7 until the adoption PR.
+
+Policy 1.8 findings ([gap assessment](https://github.com/otfabric/engineering/blob/main/audit/reviews/policy-1.8/go-knx.md)):
+closed: KNX-1 (the janitor, the client's reader), KNX-2, KNX-3 (the
+tunnel, the routing link, the client), KNX-4, KNX-5, KNX-6. The C1–C12
+rows of the callback isolation matrix are in TESTING.md.
+
+## Changes
+
+### Security
+
+- [GHSA-f8xx-4jw7-5f3f](https://github.com/otfabric/go-knx/security/advisories/GHSA-f8xx-4jw7-5f3f):
+  the readers of `tunnel.Conn` and `routing.Conn` hand their logger and
+  metrics calls to a reporter; a method that blocks or calls
+  `runtime.Goexit` does not hold or end the reader.
+- [GHSA-52h5-hrrw-p7mq](https://github.com/otfabric/go-knx/security/advisories/GHSA-52h5-hrrw-p7mq):
+  the server's janitor runs no taps or device handlers; the telegrams it
+  repeats are distributed on a lane of the server's own.
+- [GHSA-mpr2-jrhx-54wh](https://github.com/otfabric/go-knx/security/advisories/GHSA-mpr2-jrhx-54wh):
+  the server's events have a queue of their own, apart from the log
+  entries and metrics calls; an event that is dropped is counted and
+  announced by the next one (`Event.LostBefore`).
+- [GHSA-jmcp-vqf8-fgwg](https://github.com/otfabric/go-knx/security/advisories/GHSA-jmcp-vqf8-fgwg):
+  `mgmt.Responder` calls `Properties` and the `Describer` with no lock
+  held; the requests of others and `Repeat` do not wait for them.
+
+### Breaking
+
+- **The logger and the metrics of `tunnel.Conn`, `routing.Conn` and
+  `client.Client` (logger) run on a reporter**: one goroutine of the
+  type's own, the calls in order, a queue of 1024 that drops and counts
+  (`Stats().ReportsDropped`, a warning and `OnDropped` "reports", now also
+  for the tunnel and the routing link). Before, on the reader, the
+  supervisor or the caller. A metric now follows its fact. Who notices: a
+  test that reads its metrics right after `Send` returned (go-knx's own
+  routing tests now wait for them), and a logger that relied on the
+  goroutine that logs.
+- **`client.Client.OnTelegram` runs on a goroutine of the client's own**,
+  in order, behind a queue of 256 (`client.OnTelegramQueue`) with one
+  entry per callback; before, on the reader, which waited for it. A
+  telegram that finds the queue full is not given to that callback,
+  counted (`Stats().TelegramsDropped`), and the callback's next telegram
+  carries `Telegram.LostBefore`. A callback added inside another gets
+  the telegrams read after it was added. Reads and `Device` requests
+  made from a callback are answered now. Who notices: a callback that
+  falls more than 256 telegrams behind, and one that assumed it ran
+  before the reader read the next telegram.
+- **`tunnel.WithStateHandler` runs on a goroutine of the Conn's own**, in
+  order, behind a queue of 16 (`Stats().StatesDropped`); before, on the
+  goroutine that changed the state. The handler may call the Conn's
+  methods now. Who notices: a handler that read `Conn.State` and expected
+  it to equal its argument.
+- **The server's event hook has a goroutine and a queue of 1024 of its
+  own**; before, the reporter's queue, shared with the logger and the
+  metrics. A dropped event is counted in `Server.Stats().EventsDropped`
+  and announced by `Event.LostBefore`, not counted as "reports". An event
+  and the metrics or log entries of the same fact are no longer ordered
+  with respect to each other. Who notices: a monitor that counted dropped
+  events through `OnDropped` "reports", and a test that reads its metrics
+  as soon as it saw an event (go-knx's own `TestReconnectReported` now
+  waits for them).
+- **`Close` is bounded.** `server.Server`, `client.Client`, `tunnel.Conn`
+  and `routing.Conn` wait for the application's code in progress or
+  queued before `Close` at most one second (`report.StopWait`) in all;
+  then the calls in progress are abandoned and the queued ones dropped,
+  counted in `Stats()` (`Abandoned` until they return). A decision
+  `Close` abandons refuses (`server.ErrDecisionEnded`). A callback may
+  call `Close` now: it returns after that second. A `client.Link` whose
+  `Receive` or `Send` ignores its context is abandoned likewise; the
+  subscriptions and `Done` end at `Close` regardless. Before, `Close`
+  waited without a bound, and a callback that called `Close` waited for
+  itself. Who notices: an application whose callbacks take longer than a
+  second at `Close`, and one that relied on `Close` returning only after
+  every callback returned.
+- **`secure.RoutingTimer.Stop` waits for a send function in progress at
+  most `secure.StopWait` (1 s)**, then abandons it
+  (`RoutingTimer.Abandoned`); before, without a bound.
+- **`mgmt.Responder` may call `Properties` from several goroutines at
+  once** when `Handle` is called from several: implementations must be
+  safe for concurrent use (before, the responder's lock serialised
+  them). An answer whose transport connection ended or moved on while
+  it was made is not sent; the request is acknowledged.
+- **The server's janitor distributes the repetitions of its device's
+  answers on a lane of the server's own**; one that the lane cannot take
+  is dropped and counted (`OnDropped` "repetitions", new).
+- **No option restores the old behaviour.** Calling the application on a
+  protocol goroutine is what let one slow callback hold the others.
+
+Consumers (otfabric organisation; knxctl v0.15.2 and knx-interop v0.10.2
+are on v0.18.0):
+
+- **knxctl** uses `tunnel`, `routing`, `client`, `server` and
+  `discovery` with its stderr logger, `client.Subscribe` and
+  `server.Subscribe`; no `OnTelegram`, state handler, event hook or
+  metrics. Its log lines are written by the reporter, still before
+  `Close` returns. Bump without code changes.
+- **knx-interop own/go-knx** uses `client.OnTelegram` in `monitor` and
+  `answer`; both callbacks are quick, guard their state with a mutex or
+  a buffered channel, and do not call `Close`. Bump without code changes.
+
+Migration:
+
+- Read metrics and events as facts that arrive after the protocol
+  outcome; wait for them in tests.
+- Check `Telegram.LostBefore` and `Event.LostBefore`, or
+  `Stats().TelegramsDropped` and `Stats().EventsDropped`, where a gap
+  matters.
+- Make `mgmt.Properties` implementations safe for concurrent use.
+- Monitor `Stats().Abandoned` after `Close`: non-zero means a callback
+  did not return within a second.
+
+### Added
+
+- `client.Stats`, `Client.Stats`, `client.OnTelegramQueue`,
+  `client.Telegram.LostBefore` (also on `client.Response`, which embeds
+  `Telegram`; 0 there); `server.Stats`, `Server.Stats`,
+  `server.Event.LostBefore`; `tunnel.Stats`, `Conn.Stats`;
+  `routing.Stats`, `Conn.Stats`; `secure.StopWait`,
+  `RoutingTimer.Abandoned`.
+
+### Fixed
+
+- A tunnel's metrics method that blocks no longer holds the send turn:
+  the retransmission and every `Send` go on.
+- A logger or state handler that blocks no longer holds the tunnel's
+  supervisor or `Close`.
+- A client's `OnTelegram` callback that blocks no longer holds the
+  answers to reads and `Device` requests.
+
+### Tests
+
+- Each fails at v0.18.0 and passes on v0.19.0: server
+  `TestJanitorRunsNoApplicationCode`, `TestCloseFromEventHook`,
+  `TestCloseFromTap`, `TestCloseAbandonsTelegramAuthorizer`,
+  `TestCloseAbandonsConnectAuthorizer`, `TestEventsQueueApartFromLogEntries`,
+  `TestTunnelReaderRunsNoMetrics`, `TestTunnelReaderSurvivesGoexit`;
+  client `TestOnTelegramOffTheReader`, `TestCloseFromOnTelegram`,
+  `TestCloseAbandonsOnTelegram`; tunnel `TestRetransmitOffTheMetrics`,
+  `TestCloseAbandonsStateHandler`, `TestCloseFromStateHandler`,
+  `TestCloseAbandonsLogger`; routing `TestReaderRunsNoMetrics`,
+  `TestReaderSurvivesGoexit`, `TestCloseAbandonsMetrics`; mgmt
+  `TestResponderTwoPeers`.
+- New: server `TestCloseAbandonsDeviceHandler`,
+  `TestRepetitionsOnTheOwnLane`; client `TestCloseAbandonsLinkReceive`,
+  `TestCloseAbandonsLinkSend`; mgmt `TestResponderAnswerAfterDisconnect`;
+  secure `TestRoutingTimerStopAbandonsNotify`; `internal/guard`
+  `TestRunUntil`, `TestRunUntilFinishedAtStop`, `TestDelivery`,
+  `TestDeliveryStopAbandons`; `internal/report` tests of the reporter
+  (order, drops, abandonment, Goexit, a library panic not contained).
+- Changed: routing `TestSend`, `TestSendTurnPassedOn` and server
+  `TestReconnectReported` wait for the metrics; client `TestCallbackCallsClient` sends its second telegram
+  after the first callback registered the inner one;
+  `TestCaptureGroupTelegrams` paces the replay to the callback's queue
+  and checks that none was lost.
+
+### Documentation
+
+- `knx.Logger`, `knx.Metrics`, `client.Client.OnTelegram`,
+  `client.WithLogger`, `tunnel.WithStateHandler`, `tunnel.WithMetrics`,
+  `routing.WithMetrics`, `server.WithEvents`,
+  `server.WithConnectAuthorizer`, `server.WithTelegramAuthorizer`,
+  `server.WithLogger`, `server.WithMetrics`, `server.Server.Subscribe`,
+  `device.Device.OnChange`, `mgmt.Responder`; OBSERVABILITY.md (where
+  each callback runs, its queue and `Close`; `reports` for the tunnel
+  and routing link; `repetitions`), TESTING.md (C1–C12 matrix, L10,
+  L11), LIMITATIONS.md, SECURITY.md, API.md, ARCHITECTURE.md, docs/api.
+
+## Verification
+
+- `make check`.
+- `go test -race -count=3 ./...`.
+- gorelease against v0.18.0: compatible changes only (the additions
+  above); suggested version v0.19.0.
+- govulncheck: no vulnerabilities.
+
+---
+
 ## v0.18.0
 
 **Date:** 2026-12-04

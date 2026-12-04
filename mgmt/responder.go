@@ -52,6 +52,13 @@ type Describer interface {
 // access only, and its answers are secured with the tool key; plain
 // requests are not answered.
 //
+// Handle and Repeat may be called from several goroutines. The
+// Properties (and the Describer) are called with no lock of the responder
+// held, possibly from several goroutines at once: they must be safe for
+// concurrent use. One that is slow holds up only the request it answers,
+// not Repeat or the requests of others. An answer whose transport
+// connection ended, or moved on, while it was made is not sent.
+//
 // The transport layer acknowledges and checks sequence numbers. An answer
 // in a transport connection that the peer refuses (T_NAK) or does not
 // acknowledge within 3 s ([Responder.Repeat]) is repeated, at most three
@@ -66,6 +73,7 @@ type Responder struct {
 
 	mu        sync.Mutex
 	connected bool
+	gen       uint64 // counts the connections begun and ended
 	peer      knx.IndividualAddress
 	recv      uint8 // next sequence number expected from the peer
 	send      uint8 // sequence number of the next answer
@@ -85,11 +93,18 @@ func (r *Responder) Handle(f *cemi.LData) []*cemi.LData {
 	if err != nil {
 		return nil
 	}
+	if t.TPCI.Kind == apdu.TData {
+		// Connectionless: no state of the responder.
+		if a := r.answer(f, apdu.TPCI{Kind: apdu.TData}); a != nil {
+			return []*cemi.LData{a}
+		}
+		return nil
+	}
 	now := time.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.connected && now.Sub(r.last) > connectionTimeout {
-		r.connected, r.pending = false, nil
+		r.end()
 	}
 	ours := r.connected && r.peer == f.Source
 	switch t.TPCI.Kind {
@@ -98,9 +113,10 @@ func (r *Responder) Handle(f *cemi.LData) []*cemi.LData {
 			return []*cemi.LData{r.control(f.Source, apdu.TPCI{Kind: apdu.TDisconnect})}
 		}
 		r.connected, r.peer, r.recv, r.send, r.last, r.pending = true, f.Source, 0, 0, now, nil
+		r.gen++
 	case apdu.TDisconnect:
 		if ours {
-			r.connected, r.pending = false, nil
+			r.end()
 		}
 	case apdu.TAck:
 		if ours && t.TPCI.Seq == r.send {
@@ -118,20 +134,22 @@ func (r *Responder) Handle(f *cemi.LData) []*cemi.LData {
 			return []*cemi.LData{ack}
 		case r.recv:
 		default:
-			r.connected, r.pending = false, nil
+			r.end()
 			return []*cemi.LData{r.control(f.Source, apdu.TPCI{Kind: apdu.TDisconnect})}
 		}
 		r.recv = (r.recv + 1) & 0x0F
 		out := []*cemi.LData{ack}
-		if a := r.answer(f, apdu.TPCI{Kind: apdu.TDataConnected, Seq: r.send}); a != nil {
+		// The answer is made without the lock: the Properties are the
+		// application's.
+		gen, seq := r.gen, r.send
+		r.mu.Unlock()
+		a := r.answer(f, apdu.TPCI{Kind: apdu.TDataConnected, Seq: seq})
+		r.mu.Lock()
+		if a != nil && r.connected && r.gen == gen && r.send == seq {
 			out = append(out, a)
-			r.pending, r.sent, r.repeats = a, now, 0
+			r.pending, r.sent, r.repeats = a, time.Now(), 0
 		}
 		return out
-	case apdu.TData:
-		if a := r.answer(f, apdu.TPCI{Kind: apdu.TData}); a != nil {
-			return []*cemi.LData{a}
-		}
 	case apdu.TNak:
 		// The peer refuses the answer: repeat it now, within the limit.
 		if ours && t.TPCI.Seq == r.send && r.pending != nil {
@@ -158,7 +176,7 @@ func (r *Responder) Repeat(now time.Time) []*cemi.LData {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.connected && now.Sub(r.last) > connectionTimeout {
-		r.connected, r.pending = false, nil
+		r.end()
 		return []*cemi.LData{r.control(r.peer, apdu.TPCI{Kind: apdu.TDisconnect})}
 	}
 	if !r.connected || r.pending == nil || now.Sub(r.sent) < ackTimeout {
@@ -172,12 +190,18 @@ func (r *Responder) Repeat(now time.Time) []*cemi.LData {
 // repeated maxRepetitions times; r.mu is held.
 func (r *Responder) repeat(now time.Time) []*cemi.LData {
 	if r.repeats == maxRepetitions {
-		r.connected, r.pending = false, nil
+		r.end()
 		return []*cemi.LData{r.control(r.peer, apdu.TPCI{Kind: apdu.TDisconnect})}
 	}
 	r.repeats++
 	r.sent = now
 	return []*cemi.LData{r.pending.Clone()}
+}
+
+// end ends the transport connection; r.mu is held.
+func (r *Responder) end() {
+	r.connected, r.pending = false, nil
+	r.gen++
 }
 
 func (r *Responder) code() cemi.MessageCode {

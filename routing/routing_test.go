@@ -174,9 +174,8 @@ func TestSend(t *testing.T) {
 	if req.MsgCode != cemi.LDataReq {
 		t.Fatal("Send modified its argument")
 	}
-	if m.get(func(m *metrics) int { return m.sent }) != 1 {
-		t.Fatal("not sent")
-	}
+	// The metrics are called on the reporter, after Send returned.
+	eventually(t, "the sent indication counted", func() bool { return m.get(func(m *metrics) int { return m.sent }) == 1 })
 	// Hop count 0 is refused.
 	zero := frame(2)
 	zero.SetHopCount(0)

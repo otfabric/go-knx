@@ -13,13 +13,14 @@ import (
 // Logger is the logging interface accepted by the client and the server.
 // Implement it to integrate any logging library.
 //
-// Logging is silent by default. Methods are invoked synchronously on the
-// protocol path and must not block; a server's are invoked on its
-// reporter goroutine instead, in order, off its readers (see
-// server.WithEvents). A method that panics, or a panic in the formatting
-// of a value it logs, is recovered and the entry dropped. A method that
-// calls runtime.Goexit ends the goroutine of the library it runs on; the
-// server replaces its reporter when that happens.
+// Logging is silent by default. A tunnel, a routing link, a client and a
+// server call the logger on a reporter of their own, as they call
+// Metrics: in order, off their readers, timers and senders, behind a
+// queue of 1024 that drops and counts (see Metrics). A method that
+// panics, or a panic in the formatting of a value it logs, is recovered
+// and the entry dropped. A method that calls runtime.Goexit ends the
+// reporter's goroutine only. discovery calls the logger on the goroutine
+// of the Search or Describe that logs.
 type Logger interface {
 	Debugf(format string, args ...any)
 	Infof(format string, args ...any)

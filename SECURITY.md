@@ -191,8 +191,10 @@ what those allow. Neither replaces `WithSecure` or `WithToolKey`.
   `server.Server.CloseConnection(id)` ends it from the application. A
   device management connection, once granted, reads every property and
   writes the friendly name without a further decision.
-- **Close from the decision.** Close waits for the decisions that run:
-  call it from another goroutine. The request is then refused.
+- **Close from the decision.** Close cancels the decision's context and
+  waits for it at most one second (`report.StopWait`); a decision that
+  has not returned then is abandoned (counted in `Server.Stats`) and the
+  request refused. A decision may call Close.
 
 ### `server.WithTelegramAuthorizer`
 
@@ -261,11 +263,15 @@ IP Secure.
 
 ### The logger, the metrics and the event hook
 
-Between `Start` and the end of `Close` the server calls them on its
-reporter, a goroutine of its own, in the order of the calls, never on a
-reader: one that blocks holds the reports after it, not the clients. The
-reports wait in a queue of 1024; past that they are dropped and counted
-(a warning and `OnDropped` "reports" once the reporter catches up).
+Between `Start` and the end of `Close` the server calls the logger and
+the metrics on its reporter, a goroutine of its own, in the order of the
+calls, never on a reader: one that blocks holds the reports after it, not
+the clients. The reports wait in a queue of 1024; past that they are
+dropped and counted (a warning and `OnDropped` "reports" once the
+reporter catches up). The event hook has a goroutine and a queue of 1024
+of its own: log entries and metrics calls do not take an event's place. An event that finds its queue full is
+dropped and counted (`Server.Stats().EventsDropped`), and the next event
+delivered carries the number lost before it (`Event.LostBefore`).
 
 ### Facts
 

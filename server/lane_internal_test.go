@@ -5,7 +5,9 @@ package server
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
+	"sync"
 	"testing"
 
 	"github.com/otfabric/go-knx"
@@ -90,5 +92,53 @@ func TestLaneBudget(t *testing.T) {
 	defer s.lmu.Unlock()
 	if b := s.routingLanes; len(b.pending) != 0 || len(b.by) != 0 {
 		t.Fatalf("after the decisions: %d pending, sources %v", len(b.pending), b.by)
+	}
+}
+
+// dropRecorder counts OnDropped by reason.
+type dropRecorder struct {
+	knx.NopMetrics
+	mu      sync.Mutex
+	dropped map[string]int
+}
+
+func (m *dropRecorder) OnDropped(_ net.Addr, reason string) {
+	m.mu.Lock()
+	m.dropped[reason]++
+	m.mu.Unlock()
+}
+
+// The repetitions of the server's device's answers are distributed on the
+// server's own lane, which takes laneWaiting behind the one running; a
+// further one is dropped and counted (repetitions).
+func TestRepetitionsOnTheOwnLane(t *testing.T) {
+	m := &dropRecorder{dropped: map[string]int{}}
+	s, err := New(WithMetrics(m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	s.Subscribe(func(Telegram) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+	})
+	defer s.Close()
+	defer close(release)
+	tpdu := apdu.TPDU{TPCI: apdu.TPCI{Kind: apdu.TDataConnected}, APCI: apdu.DeviceDescriptorReadService}.Bytes()
+	f := cemi.NewIndividualFrame(cemi.LDataInd, knx.MustParseIndividualAddress("15.15.0"), knx.MustParseIndividualAddress("1.1.10"), knx.PrioritySystem, tpdu)
+	s.repeated(f.Clone())
+	<-entered
+	for range laneWaiting + 1 {
+		s.repeated(f.Clone())
+	}
+	m.mu.Lock()
+	n := m.dropped["repetitions"]
+	m.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("%d repetitions dropped, want 1", n)
 	}
 }

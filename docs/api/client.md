@@ -42,6 +42,12 @@ const MaxPropertyData = 250
 
 MaxPropertyData is the most property data PropertyWrite sends: the TPDU of an A\_PropertyValue\_Write (2 octets of TPCI and APCI, 4 of object, property, count and start, then the data) fits a cEMI NPDU of 255 octets. Secured access (tool key) adds Data Secure octets, so a smaller write can still be refused with knx.ErrInvalidValue at send.
 
+```go
+const OnTelegramQueue = 256
+```
+
+OnTelegramQueue bounds the telegrams waiting for the OnTelegram callbacks, one per callback; one that finds it full is dropped and counted (Stats.TelegramsDropped, Telegram.LostBefore).
+
 ## Types
 
 ### type Client
@@ -52,6 +58,18 @@ type Client struct {
 	// size of answers
 	// answers waiting for the link
 	// answers that found the queue full
+
+	// closed when the client stopped reading
+
+	// readerDone and answersDone are closed when the reader and the
+	// answer sender end; closed ends Close. inLink counts the calls of
+	// the link (Receive, Send) in progress on them.
+
+	// Close stopped waiting for the link
+
+	// rep calls the application's logger, hookQ its OnTelegram
+	// callbacks, each on a goroutine of its own: the reader and the
+	// answer sender do not wait for them.
 
 }
 ```
@@ -88,7 +106,7 @@ New returns a client over link and starts reading it.
 func (c *Client) Close() error
 ```
 
-Close closes the link and ends the subscriptions.
+Close closes the link and ends the subscriptions. It waits for the reader and the answer sender to end, and for the OnTelegram callbacks and log entries queued before, at most report.StopWait (1 s) for all: a link whose Receive or Send does not return, or a callback that does not, is abandoned then and counted (Stats.Abandoned); the subscriptions end and Done is closed either way. Close may be called from an OnTelegram callback: it returns after that bound. A second Close waits for the first and returns nil.
 
 #### func (Client) Device
 
@@ -168,9 +186,17 @@ Link returns the link.
 func (c *Client) OnTelegram(f func(Telegram)) (remove func())
 ```
 
-OnTelegram calls f, from the client's reader goroutine, for every group telegram; it must not block. The returned function removes it.
+OnTelegram calls f for every group telegram the client reads after f was added. The returned function removes it.
 
-f may call the methods of the client that do not wait for a telegram (Subscribe, OnTelegram, Err, Done, the returned function), but not Close: Close waits for the reader, which is running f, so call it from another goroutine. A read (GroupRead, GroupReadAll) or a Device request made from f gets no answer while f runs. An f that does not return normally is stopped there and logged at error level with its stack; the reader goes on as if f had returned.
+f runs on a goroutine of the client's own, one telegram after another in order; the reader does not wait for it, so reads and Device requests are answered while f runs. The telegrams wait in a queue of OnTelegramQueue, one entry per callback; one that finds it full is not given to that callback, counted (Stats.TelegramsDropped), and the next telegram it gets says how many it missed (Telegram.LostBefore). f may call the client's methods, Close included: Close waits for the callbacks queued before it at most one second, then abandons them (counted in Stats). An f that does not return normally is stopped there and logged at error level with its stack; the client goes on as if f had returned.
+
+#### func (Client) Stats
+
+```go
+func (c *Client) Stats() Stats
+```
+
+Stats returns the client's Stats.
 
 #### func (Client) Subscribe
 
@@ -324,7 +350,7 @@ WithDataSecure secures the group communication with KNX Data Secure: telegrams t
 func WithLogger(l knx.Logger) Option
 ```
 
-WithLogger sets the logger.
+WithLogger sets the logger, which the client calls on its reporter (knx.Logger).
 
 #### func WithMaxPendingAnswers
 
@@ -361,6 +387,25 @@ type Response struct {
 ```
 
 Response is an answer to a group read.
+
+### type Stats
+
+```go
+type Stats struct {
+	// ReportsDropped counts the log entries dropped: the logger's queue
+	// of 1024 was full, or Close stopped waiting for them.
+	ReportsDropped uint64
+	// TelegramsDropped counts the telegrams not given to an OnTelegram
+	// callback: the queue was full, or Close stopped waiting for them.
+	TelegramsDropped uint64
+	// Abandoned counts the calls of application code (the logger, an
+	// OnTelegram callback, the link's Receive or Send) that Close stopped
+	// waiting for and that have not returned yet.
+	Abandoned int
+}
+```
+
+Stats is a client's accounting of the application code it calls, and of what Close abandoned. It is read without calling the application.
 
 ### type Subscription
 
@@ -410,6 +455,12 @@ type Telegram struct {
 	Frame *cemi.LData
 	// Secure is set for a telegram received with KNX Data Secure.
 	Secure bool
+	// LostBefore is, for an OnTelegram callback, how many telegrams it
+	// did not get before this one because its queue was full: a gap, also
+	// counted in Stats.TelegramsDropped. 0 elsewhere: for subscriptions,
+	// which count their own (Subscription.Dropped), and for reads
+	// (Response).
+	LostBefore uint64
 }
 ```
 

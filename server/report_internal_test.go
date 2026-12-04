@@ -12,6 +12,7 @@ import (
 
 	"github.com/otfabric/go-knx"
 	"github.com/otfabric/go-knx/internal/leak"
+	"github.com/otfabric/go-knx/internal/report"
 )
 
 // heldLog is a knx.Logger whose first entry waits for release; it keeps
@@ -67,10 +68,10 @@ func TestReportsDropped(t *testing.T) {
 		t.Fatal("the reporter did not call the logger")
 	}
 	const extra = 10
-	for range reportQueue + extra {
+	for range report.Queue + extra {
 		s.o.logger.Debugf("queued")
 	}
-	if n := s.rep.dropped.Load(); n != extra {
+	if n := s.rep.Dropped(); n != extra {
 		t.Fatalf("%d reports dropped, want %d", n, extra)
 	}
 	close(l.release)
@@ -188,8 +189,8 @@ func TestDiscardsLoggedOnceASecond(t *testing.T) {
 	}
 	defer s.Close()
 	discard := func() {
-		if s.rep.discarded.Add(1) == 1 {
-			s.rep.send(report{op: opFlush})
+		if s.discarded.Add(1) == 1 {
+			s.rep.Flush()
 		}
 	}
 	next := func(what string) time.Time {
@@ -212,32 +213,7 @@ func TestDiscardsLoggedOnceASecond(t *testing.T) {
 	if d := next("a second later").Sub(first); d < discardLogInterval/2 {
 		t.Fatalf("the second warning came %v after the first", d)
 	}
-	if n := s.rep.discarded.Load(); n != 0 {
+	if n := s.discarded.Load(); n != 0 {
 		t.Fatalf("%d discards not logged", n)
-	}
-}
-
-// panicLog is a knx.Logger whose Debugf panics, not guarded.
-type panicLog struct{ knx.Logger }
-
-func (panicLog) Debugf(string, ...any) { panic("the library") }
-
-// A panic of the reporter that is not the application's (here a logger
-// the library did not guard) is not contained: it goes on up.
-func TestReporterDoesNotContainALibraryPanic(t *testing.T) {
-	r := &reporter{log: panicLog{knx.NopLogger()}, met: knx.NopMetrics{}, q: make(chan report, 1), done: make(chan struct{})}
-	r.q <- report{op: opDebugf, format: "x"}
-	got := make(chan any, 1)
-	go func() {
-		defer func() { got <- recover() }()
-		r.run()
-	}()
-	select {
-	case p := <-got:
-		if p != "the library" {
-			t.Fatalf("recovered %v", p)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("the reporter did not end")
 	}
 }

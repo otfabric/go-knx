@@ -65,13 +65,34 @@ type unless a package is named.
 | L7 | Response after the request ended | T `TestLateAndDuplicateAcks`, `TestSendConfirmMissing`, `TestSendContextEndsBeforeAck`; C `TestGroupReadCancelLeavesNothing`; D `TestDeviceRequestAfterCancel`; devmgmt `TestLateConfirmationDiscarded` (a confirmation that arrived before the next request is discarded) | devmgmt: a confirmation that arrives after the next request of the same property was sent is taken for its answer (cEMI carries no correlation; LIMITATIONS.md) |
 | L8 | Response after a reconnection | T `TestAckOfEarlierConnection`, `TestUnacknowledgedRequestOfEarlierConnection`, `TestReconnect`; e2e `TestReconnectAfterServerRestart`, `TestHostileReconnectSameEndpoint`, `TestChaosBlackhole` | R, C, D, S: n/a, no reconnection. T: an acknowledgement of the earlier connection that arrives after the first request of the new one was written, with the same channel and sequence number, cannot be told apart on the wire |
 | L9 | A callback calls a public method | C `TestCallbackCallsClient`; S `TestTapCallsServer` | T: n/a, `WithStateHandler` forbids calling the Conn. R, D: n/a, no callbacks |
-| L10 | A callback calls Close | C `TestCallbackClosesClient`; S `TestTapClosesServer` (from another goroutine: `Close` returns after the callback) | a callback that calls `Close` itself waits for its own goroutine (API.md, "Callbacks") |
-| L11 | Slow callback | C `TestSubscribe` (a full subscription drops and counts); S `TestClientNotAcking`, `TestConcurrentClients` (one sender per connection) | callbacks run on the reader and must not block: no isolation is promised |
+| L10 | A callback calls Close | C `TestCallbackClosesClient`, `TestCloseFromOnTelegram`; S `TestTapClosesServer` (from another goroutine: `Close` returns after the callback), `TestCloseFromTap`, `TestCloseFromEventHook`; T `TestCloseFromStateHandler` | a callback that calls `Close` itself makes `Close` wait one second (`report.StopWait`) before it abandons that callback |
+| L11 | Slow callback | C `TestOnTelegramOffTheReader`, `TestSubscribe` (a full subscription drops and counts); S `TestJanitorRunsNoApplicationCode`, `TestClientNotAcking`, `TestConcurrentClients` (one sender per connection); T `TestRetransmitOffTheMetrics`, server `TestTunnelReaderRunsNoMetrics`; R `TestReaderRunsNoMetrics` | — |
 | L12 | Queue at capacity | T `TestQueueFull`; R `TestReceiveErrorsAndQueue`, `TestLostMessageAndEventOverflow`; C `TestSubscribe`, `TestGroupReadAllMaxResponses`, `TestAnswersBounded`, `TestAnswersBoundedByOption`; S `TestQueueFull`, `TestChannelsExhausted`, `TestDeviceManagementLimit`, `TestTCPLimitPlain`; discovery `TestSearchMaxResults` | the 16 responses of a pending read and the 32 frames of a `Device` drop without a counter |
 | L13 | Concurrent sessions | S `TestConcurrentClients`, `TestSecureTunnelSourceBound`, `TestSecureSessionUDPSpoofedRequests`; e2e `TestHostileSpoofedChannelFrames`, `TestHostileSequence` | T, R, C, D: n/a, one session |
 | L14 | Failure during construction | T `TestDialFailureReleasesSocket`, `TestSecureDialContextEnds`, `TestDialErrors`, `TestDialRefused`, `TestDialTimeout`, `TestHandshakeErrors`; R `TestSecureListenContextEnds`, `TestListenErrors`; S `TestStartFailureReleasesSockets`, `TestOptionsAndStartErrors`, `TestStartAddressNotAvailable` | C, D: n/a, `New` and `Device` open nothing |
 | L15 | Shutdown(ctx) | — | n/a: no type has a graceful shutdown; `Server.Serve(ctx)` closes when its context ends (`TestLifecycle`) |
 | L16 | Close racing a reconnection | T `TestCloseWhileReconnecting`, `TestCloseReleasesChannelOfReconnection` | a CONNECT_RESPONSE more than 1 s after `Close` began finds the socket closed: the server keeps that channel until its heartbeat timeout |
+
+## Callback isolation matrix (C1–C12)
+
+The rows of otfabric/engineering `standards/concurrency.md`. Where each
+callback runs, its queue and what `Close` waits for:
+[OBSERVABILITY.md](OBSERVABILITY.md#application-callbacks).
+
+| Row | Scenario | Tests | Not applicable, or not covered |
+|---|---|---|---|
+| C1 | A callback blocks | server `TestJanitorRunsNoApplicationCode` (a tap blocked on a repetition of the server's device does not hold heartbeat expiry), `TestTunnelReaderRunsNoMetrics`, `server/telegramlane_test.go` and `server/connectdecision_test.go` (a blocked decision holds only its connection or sender); client `TestOnTelegramOffTheReader`; tunnel `TestRetransmitOffTheMetrics`; routing `TestReaderRunsNoMetrics`; mgmt `TestResponderTwoPeers` (one requester's `Properties` call does not hold another requester or `Repeat`) | — |
+| C2 | A callback re-enters its API | client `TestCallbackCallsClient`; server `TestTapCallsServer` | — |
+| C3 | A callback calls another API of the library | — | not covered: no lock of the library is held while a callback runs, so there is no lock order to invert |
+| C4 | A callback calls Close | client `TestCloseFromOnTelegram`; server `TestCloseFromTap`, `TestCloseFromEventHook`; tunnel `TestCloseFromStateHandler` | — |
+| C5 | Every reservation taken | server `TestConnectDecisionBudget`, `TestConnectDecisionShareOfOneSource`, `TestLaneBudget`, `TestTelegramShareRefusesNoOrdinaryTraffic` | — |
+| C6 | Repeated timeouts | server `TestConnectDecisionBudget`, `TestLaneBudget` (the budgets are released when a decision ends); client `TestAnswersBounded` | no test over generations under `testing/synctest` |
+| C7 | A result after its deadline, its session's end or Close | server `TestConnectDecisionDeadline`, `TestTelegramDecisionDeadline`, `TestConnectAuthorizerLateAfterClose`, `TestTelegramAuthorizerLateAfterClose`, `TestTelegramAuthorizerLateAfterConnectionEnd`; mgmt `TestResponderAnswerAfterDisconnect` | — |
+| C8 | An observer blocks or fails | server `TestEventsQueueApartFromLogEntries`, `server/report_internal_test.go`, `server/observers_test.go`; `internal/guard` `TestDelivery` (bounded queue, drops counted, the gap announced, order kept); `internal/report` `TestReporterDrops` | — |
+| C9 | A store commits and fails | — | n/a: no store callback; the Data Secure replay state is read from the table by the application (LIMITATIONS.md) |
+| C10 | Panic or Goexit in a callback | server `TestMetricsGoexitOnTheReadLoop`, `TestLoggerGoexitOnTheJanitor`, `TestCallbacksThatEndTheirGoroutine`, `TestTunnelReaderSurvivesGoexit`; client `TestOnTelegramGoexit`; tunnel `TestStateHandlerFailures`; routing `TestReaderSurvivesGoexit`; `internal/guard` `TestRunGoexit`; `internal/report` `TestReporterGoexit` | — |
+| C11 | Close while a callback is abandoned | server `TestCloseAbandonsTelegramAuthorizer`, `TestCloseAbandonsConnectAuthorizer`; client `TestCloseAbandonsOnTelegram`, `TestCloseAbandonsLinkReceive`, `TestCloseAbandonsLinkSend`; tunnel `TestCloseAbandonsStateHandler`, `TestCloseAbandonsLogger`; routing `TestCloseAbandonsMetrics`; secure `TestRoutingTimerStopAbandonsNotify`; `internal/guard` `TestRunUntil`, `TestDeliveryStopAbandons`; `internal/report` `TestReporterStopAbandons` | — |
+| C12 | Nothing configured | server `TestRequestAllocationBudgetUnset` | — |
 
 The tests of construction failures and of `Close` count the open file
 descriptors of the process before and after, next to the goroutine check of

@@ -292,6 +292,8 @@ type Responder struct {
 	// Code is the message code of the answers; zero is L_Data.ind.
 	Code cemi.MessageCode
 
+	// counts the connections begun and ended
+
 	// next sequence number expected from the peer
 	// sequence number of the next answer
 
@@ -305,6 +307,8 @@ type Responder struct {
 Responder answers remote device management addressed to one device: A\_PropertyValue\_Read and \_Write, A\_PropertyDescription\_Read (with a [Describer](#type-describer)), A\_DeviceDescriptor\_Read (type 0), connectionless and in one transport connection at a time.
 
 With Security, which holds the device's tool key, management is secured: the responder answers S-A\_Sync\_Req and S-A\_Data with tool access only, and its answers are secured with the tool key; plain requests are not answered.
+
+Handle and Repeat may be called from several goroutines. The Properties (and the Describer) are called with no lock of the responder held, possibly from several goroutines at once: they must be safe for concurrent use. One that is slow holds up only the request it answers, not Repeat or the requests of others. An answer whose transport connection ended, or moved on, while it was made is not sent.
 
 The transport layer acknowledges and checks sequence numbers. An answer in a transport connection that the peer refuses (T\_NAK) or does not acknowledge within 3 s ([Responder.Repeat](#func-responder-repeat)) is repeated, at most three times; then the responder ends the connection.
 

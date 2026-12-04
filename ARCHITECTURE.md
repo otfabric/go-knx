@@ -97,39 +97,49 @@ other than a closed socket, but pause first: 5 ms, twice as long after each
 further error up to 1 s, 5 ms again after a success (`internal/backoff`).
 `Close` ends a pause.
 
-The application's callbacks (`client.Client.OnTelegram`,
-`server.Server.Subscribe`, the `OnChange` handler of a device in a server,
-`tunnel.WithStateHandler`, and the server's decision points and event
-hook) are called from these goroutines, which wait for them, with no lock
-held. Each call runs on a goroutine of its own (`internal/guard`), so that
-`runtime.Goexit` in a callback ends only that goroutine and not the reader
-that called it. They may call the methods of the client or server, except
-`Close`, which waits for the goroutine that called them. A callback that
-does not return normally is stopped where the library called it and
-logged at error level with its stack; the goroutine goes on, and a
-decision that did not return normally refuses. `knx.Metrics` methods run
-on the library's goroutine, with their panics recovered.
+None of these goroutines (readers, heartbeat and supervisor, send turn,
+janitor, timers) runs the application's code or waits for it. The
+logger and the metrics of a tunnel, a routing link, a client and a server
+run on the type's reporter (`internal/report`): one goroutine, a queue of
+1024, the calls in order, drops counted. `client.Client.OnTelegram`,
+`tunnel.WithStateHandler` and the server's event hook run on a goroutine
+of the type's own behind a bounded queue (`guard.Delivery`) that drops,
+counts and announces the gap to the next call. `server.Server.Subscribe`,
+the `OnChange` handler of a device in a server and the decision points
+run on the lane, connection goroutine or decision goroutine that waits
+for them, never the UDP read loop or the janitor: the janitor hands the
+repetitions of the server's device's answers to the server's own lane.
+Each call runs on a goroutine of its own (`guard.RunUntil`), so that
+`runtime.Goexit` in a callback ends only that goroutine, and so that
+`Close` can stop waiting: it waits for the application's code in
+progress or queued before it at most `report.StopWait` (1 s), then
+abandons it, counted in `Stats()` until it returns; the library's own
+goroutines have ended when `Close` returns. A callback may call `Close`.
+A callback that does not return normally is stopped where the library
+called it and logged at error level with its stack; the goroutine goes
+on, and a decision that did not return normally refuses.
 
 The server asks `WithConnectAuthorizer` after its own checks of a
 CONNECT_REQUEST and before it takes a channel: over UDP on a goroutine of
 its own, counted under `s.mu` (at most `maxConnectDecisions` and a
 source's share of them, `sourceOf` and `shareOf` in `server/lane.go`, the
-next refused at once) and joined by `Close`, which then completes the
-request; over TCP on the connection's goroutine. Its context has the
+next refused at once) and joined by `Close`, which abandons the decision
+past `report.StopWait` and then completes the request; over TCP on the connection's goroutine. Its context has the
 deadline CONNECT_REQUEST_TIMEOUT, past which its answer is discarded.
 `WithTelegramAuthorizer` runs after the sequence and source checks of a
 telegram and before `distribute`: over UDP on a lane (`server/lane.go`),
 a goroutine per tunnelling connection or routing sender that takes their
 telegrams in order, counted under `s.lmu` in a budget per kind with a
 share per source (a lane past the share waits, refused only when the
-budget is full and its source has its share) and joined by `Close`; over
+budget is full and its source has its share) and joined by `Close` as
+above; over
 TCP on the connection's goroutine. Without a decision, tap or device a
 telegram over UDP is distributed on the read loop unless its lane runs.
-Its context has a deadline of 3 s. The server's logger, metrics and
-event hook are called by the reporter (`server/report.go`): one goroutine,
-a bounded queue, the calls in order, drops counted; started with the
-sockets and drained at the end of `Close`. The UDP read loop calls no
-code of the application.
+Its context has a deadline of 3 s. The server's logger and metrics are
+called by its reporter, its event hook by a delivery of its own with a
+queue of its own (`server/report.go`); both are started with the sockets
+and drained at the end of `Close`, within its bound. The UDP read loop
+calls no code of the application.
 Their context is the server's (cancelled by `Close`) or, for a telegram,
 the connection's (cancelled when it ends); after a decision allows, the
 server checks both again and refuses when either has ended. Every connection has an

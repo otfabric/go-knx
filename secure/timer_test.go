@@ -466,3 +466,37 @@ func TestRoutingTimerStopWaitsForNotify(t *testing.T) {
 		r.Stop() // a second Stop returns
 	})
 }
+
+// TestRoutingTimerStopAbandonsNotify: a send function that does not
+// return holds Stop for StopWait at most; it is counted (Abandoned) until
+// it returns.
+func TestRoutingTimerStopAbandonsNotify(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var sends atomic.Int32
+		sending, release := make(chan struct{}), make(chan struct{})
+		r := NewRoutingTimer(Key{}, [6]byte{0, 0xfa, 0, 0, 0, 1}, 100*time.Millisecond, func(*knxnetip.TimerNotify) {
+			if sends.Add(1) == 2 {
+				close(sending)
+				<-release
+			}
+		})
+		r.Synchronize(context.Background())
+		<-sending
+		if n := r.Abandoned(); n != 0 {
+			t.Errorf("Abandoned() = %d before Stop, want 0", n)
+		}
+		start := time.Now()
+		r.Stop()
+		if d := time.Since(start); d != StopWait {
+			t.Errorf("Stop returned after %v, want %v", d, StopWait)
+		}
+		if n := r.Abandoned(); n != 1 {
+			t.Errorf("Abandoned() = %d, want 1", n)
+		}
+		close(release)
+		synctest.Wait()
+		if n := r.Abandoned(); n != 0 {
+			t.Errorf("Abandoned() = %d after the send returned, want 0", n)
+		}
+	})
+}

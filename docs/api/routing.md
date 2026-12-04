@@ -43,6 +43,9 @@ type Conn struct {
 	// control and transmits. A Send that waits for the turn leaves when
 	// its context ends or the Conn closes.
 
+	// rep calls the application's logger and metrics on a goroutine of
+	// its own: the reader and the timer do not wait for them.
+
 }
 ```
 
@@ -105,6 +108,14 @@ func (c *Conn) Send(ctx context.Context, f cemi.Frame) error
 Send sends a cEMI frame (an L\_Data.ind) as a ROUTING\_INDICATION; a source of 0.0.0 is replaced by the Conn's individual address. It waits for the pause after the previous indication and for the flow control of a ROUTING\_BUSY, and refuses frames with hop count 0.
 
 Sends take turns. Every wait of Send ends when ctx ends (with ctx's error) or the Conn closes (knx.ErrClosed): the wait for the turn while another Send waits for the flow control, and the wait for the flow control itself. A Send whose context deadline passes, in a wait or during the write, returns an error matching knx.ErrTimeout and context.DeadlineExceeded. After Close, Send returns knx.ErrClosed and sends nothing.
+
+#### func (Conn) Stats
+
+```go
+func (c *Conn) Stats() Stats
+```
+
+Stats returns the Conn's Stats.
 
 ### type Event
 
@@ -189,7 +200,7 @@ WithMaxBusyPause bounds the pause after a ROUTING\_BUSY, the frame's wait time a
 func WithMetrics(m knx.Metrics) Option
 ```
 
-WithMetrics sets the metrics callbacks. A method that panics is recovered and logged at error level; the connection goes on as if it had returned.
+WithMetrics sets the metrics callbacks, which the Conn calls on its reporter (knx.Metrics). A method that panics is recovered and logged at error level; the connection goes on as if it had returned.
 
 #### func WithQueueSize
 
@@ -230,3 +241,19 @@ func WithTTL(ttl int) Option
 ```
 
 WithTTL sets the multicast TTL (default 16).
+
+### type Stats
+
+```go
+type Stats struct {
+	// ReportsDropped counts the calls of the logger and the metrics that
+	// were dropped: the reporter's queue of 1024 was full, or Close
+	// stopped waiting for them.
+	ReportsDropped uint64
+	// Abandoned counts the calls of the logger or the metrics that Close
+	// stopped waiting for and that have not returned yet.
+	Abandoned int
+}
+```
+
+Stats is a Conn's accounting of the logger and metrics calls it makes through its reporter, and of what Close abandoned. It is read without calling the application.

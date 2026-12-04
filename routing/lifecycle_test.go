@@ -141,6 +141,10 @@ func TestSendTurnPassedOn(t *testing.T) {
 			t.Fatalf("Send %d after the pause: %v", i, err)
 		}
 	}
+	eventually(t, "two indications counted", func() bool { return m.get(func(m *metrics) int { return m.sent }) == 2 })
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if n := m.get(func(m *metrics) int { return m.sent }); n != 2 {
 		t.Errorf("%d indications sent, want 2 (the cancelled one is not sent)", n)
 	}

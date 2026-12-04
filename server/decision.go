@@ -265,6 +265,10 @@ type Event struct {
 	Origin Origin
 	Frame  *cemi.LData
 	Err    error
+	// LostBefore is how many events were not delivered to the hook
+	// before this one because its queue was full (WithEvents): a gap,
+	// also counted in Stats.EventsDropped.
+	LostBefore uint64
 }
 
 // WithConnectAuthorizer sets a decision point for every CONNECT_REQUEST
@@ -296,9 +300,11 @@ type Event struct {
 // runs, the request holds nothing of the server but its place among the
 // 8 (over UDP) or its TCP slot. What it allows is the connection, for its
 // life: the server does not ask again. The grant ends with the
-// connection (EventDisconnected); CloseConnection ends it. Close waits
-// for the decisions that run: a decision that calls Close refuses, and
-// Close waits for it (call Close from another goroutine).
+// connection (EventDisconnected); CloseConnection ends it. Close cancels
+// the context of the decisions that run and waits for them at most one
+// second; a decision that has not returned by then is abandoned (counted
+// in Server.Stats) and refuses (ErrDecisionEnded). A decision that calls
+// Close refuses, and Close returns after that second.
 func WithConnectAuthorizer(a ConnectAuthorizer) Option {
 	return func(o *options) error { o.connectAuth = a; return nil }
 }
@@ -337,8 +343,8 @@ func WithConnectAuthorizer(a ConnectAuthorizer) Option {
 // EventTelegramRefused whose Err wraps context.DeadlineExceeded). While it
 // runs, the connection keeps its channel and address, the request has
 // been acknowledged (TUNNELLING_ACK over UDP), and the client waits for
-// the L_Data.con. It grants one telegram. A decision that calls Close
-// refuses: Close waits for it (call Close from another goroutine).
+// the L_Data.con. It grants one telegram. Close abandons a decision as
+// WithConnectAuthorizer says.
 func WithTelegramAuthorizer(a TelegramAuthorizer) Option {
 	return func(o *options) error { o.telegramAuth = a; return nil }
 }
@@ -348,17 +354,19 @@ func WithTelegramAuthorizer(a TelegramAuthorizer) Option {
 // secure sessions, sessions and TCP connections refused at a limit, and
 // the decisions of the decision points. While the server runs (from Start
 // to the end of Close), f is called on a goroutine of the server's own,
-// the reporter, which also calls the logger and the metrics, one call
-// after another in the order they were made, with no lock held: no
-// reader of the server waits for it. The reports wait in a queue of 1024;
-// when it is full, a report is dropped and counted, and the reporter logs
-// how many at warning level and calls Metrics.OnDropped with the reason
-// "reports" once it has caught up. Close returns after the reports made
-// before it. Outside Start and Close, f is called on the goroutine that
-// established the fact. f gets a copy: what it changes changes nothing.
-// An f that does not return normally is stopped there and logged at error
-// level, and the server goes on as if it had returned. An f that calls
-// Close waits for itself: call Close from another goroutine.
+// one event after another in the order they were established, with no
+// lock held: no goroutine of the server waits for it. The events wait in
+// a queue of 1024 of their own, apart from the logger's and the metrics'
+// (WithLogger): log entries and metrics calls never take their place.
+// When it is full, an event is dropped and counted (Server.Stats), and
+// the next event delivered says how many were lost before it
+// (Event.LostBefore). Close waits for the events established before it
+// at most one second, then abandons the call in progress and drops the
+// rest, counted. Outside Start and Close, f is called on the goroutine
+// that established the fact. f gets a copy: what it changes changes
+// nothing. An f that does not return normally is stopped there and logged
+// at error level, and the server goes on as if it had returned. f may call
+// Close; it returns after that second.
 func WithEvents(f func(Event)) Option {
 	return func(o *options) error { o.events = f; return nil }
 }
@@ -368,8 +376,8 @@ func (s *Server) emit(e Event) {
 	if s.o.events == nil {
 		return
 	}
-	if !s.rep.send(report{op: opEvent, event: &e}) {
-		s.rep.event(e)
+	if !s.events.Send(e) {
+		s.event(e)
 	}
 }
 
@@ -377,7 +385,12 @@ func (s *Server) emit(e Event) {
 // ErrDecisionFailed when it did not return normally.
 func (s *Server) decide(name string, f func() error) error {
 	var err error
-	if fail := guard.Run(name, func() { err = f() }); fail != nil {
+	fail, abandoned := guard.RunUntil(name, s.abandon, &s.calls, func() { err = f() })
+	if abandoned {
+		// Close stopped waiting for it: whatever it decides refuses.
+		return ErrDecisionEnded
+	}
+	if fail != nil {
 		guard.Report(s.o.logger, fail)
 		return fmt.Errorf("%w: %v", ErrDecisionFailed, fail)
 	}

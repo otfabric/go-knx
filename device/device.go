@@ -229,9 +229,11 @@ func (d *Device) Object(name string) (*GroupObject, bool) {
 // changed a group object. It must not block.
 //
 // The handler runs on the goroutine that calls Handle and may call the
-// device's methods. In a server (server.Server.AddDevice) that goroutine
-// is the server's: the handler may call the server's methods but not its
-// Close (call it from another goroutine), and a handler that does not
+// device's methods. In a server (server.Server.AddDevice) the server
+// calls Handle as it calls its taps (server.Server.Subscribe): the
+// handler may call the server's methods, Close included; Close waits for
+// a handler in progress at most one second, then abandons it and
+// distributes none of the device's answers to it. A handler that does not
 // return normally is stopped there and logged by the server at error
 // level with its stack; the device then sends no answer to that telegram.
 func (d *Device) OnChange(f func(Event)) {

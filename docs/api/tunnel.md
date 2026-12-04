@@ -78,6 +78,11 @@ type Conn struct {
 
 	// closed when the supervisor ended; nil before it starts
 
+	// rep calls the application's logger and metrics, states its state
+	// handler, each on a goroutine of its own: none of the Conn's
+	// goroutines (reader, heartbeat, supervisor) or its send turn waits
+	// for application code.
+
 }
 ```
 
@@ -190,6 +195,14 @@ func (c *Conn) State() knx.State
 ```
 
 State returns the connection state.
+
+#### func (Conn) Stats
+
+```go
+func (c *Conn) Stats() Stats
+```
+
+Stats returns the Conn's Stats.
 
 #### func (Conn) TCP
 
@@ -312,7 +325,7 @@ WithLogger sets the logger. Logging is silent by default.
 func WithMetrics(m knx.Metrics) Option
 ```
 
-WithMetrics sets the metrics callbacks. A method that panics is recovered and logged at error level; the connection goes on as if it had returned.
+WithMetrics sets the metrics callbacks, which the Conn calls on its reporter (knx.Metrics). A method that panics is recovered and logged at error level; the connection goes on as if it had returned.
 
 #### func WithNAT
 
@@ -368,7 +381,7 @@ WithSessionKeepAlive sets the idle time after which a KNX IP Secure session ([Wi
 func WithStateHandler(f func(knx.State, error)) Option
 ```
 
-WithStateHandler calls f on every state change, with the error that caused it (nil for a normal change). f must not block or call the Conn. An f that does not return normally (a panic, runtime.Goexit) is stopped there and logged at error level with its stack; the Conn goes on as if it had returned.
+WithStateHandler calls f on every state change, with the error that caused it (nil for a normal change). f runs on a goroutine of the Conn's own, one change after another in order; no goroutine of the tunnel (its reader, its supervisor, a Send) waits for it. The changes wait in a queue of 16; one that finds it full is dropped and counted (Conn.Stats; Conn.State has the current state). Close waits for the changes made before it, the final StateClosed included, at most one second, then abandons f (counted in Conn.Stats). f may call the Conn's methods; Close from f returns after that second. An f that does not return normally (a panic, runtime.Goexit) is stopped there and logged at error level with its stack; the Conn goes on as if it had returned.
 
 #### func WithTCP
 
@@ -385,3 +398,24 @@ func WithUDP() Option
 ```
 
 WithUDP tunnels over UDP: with WithSecure, the secure session runs over UDP (KNXnet/IP Secure unicast sessions) instead of TCP.
+
+### type Stats
+
+```go
+type Stats struct {
+	// ReportsDropped counts the calls of the logger and the metrics that
+	// were dropped: the reporter's queue of 1024 was full, or Close
+	// stopped waiting for them.
+	ReportsDropped uint64
+	// StatesDropped counts the state changes not given to the state
+	// handler: its queue of 16 was full, or Close stopped waiting for
+	// them. State returns the current state.
+	StatesDropped uint64
+	// Abandoned counts the calls of the logger, the metrics or the state
+	// handler that Close stopped waiting for and that have not returned
+	// yet.
+	Abandoned int
+}
+```
+
+Stats is a Conn's accounting of the application code it calls through its reporter and state delivery, and of what Close abandoned. It is read without calling the application.

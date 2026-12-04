@@ -33,6 +33,7 @@ import (
 	"github.com/otfabric/go-knx/datasecure"
 	"github.com/otfabric/go-knx/dpt"
 	"github.com/otfabric/go-knx/internal/guard"
+	"github.com/otfabric/go-knx/internal/report"
 	"github.com/otfabric/go-knx/routing"
 	"github.com/otfabric/go-knx/tunnel"
 )
@@ -77,6 +78,12 @@ type Telegram struct {
 	Frame *cemi.LData
 	// Secure is set for a telegram received with KNX Data Secure.
 	Secure bool
+	// LostBefore is, for an OnTelegram callback, how many telegrams it
+	// did not get before this one because its queue was full: a gap, also
+	// counted in Stats.TelegramsDropped. 0 elsewhere: for subscriptions,
+	// which count their own (Subscription.Dropped), and for reads
+	// (Response).
+	LostBefore uint64
 }
 
 // Decode decodes the value with datapoint type id.
@@ -108,10 +115,61 @@ type Client struct {
 	answers        chan *cemi.LData // answers waiting for the link
 	answersDropped atomic.Uint64    // answers that found the queue full
 
-	done   chan struct{}
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
-	once   sync.Once
+	done     chan struct{} // closed when the client stopped reading
+	doneOnce sync.Once
+	cancel   context.CancelFunc
+	once     sync.Once
+
+	// readerDone and answersDone are closed when the reader and the
+	// answer sender end; closed ends Close. inLink counts the calls of
+	// the link (Receive, Send) in progress on them.
+	readerDone  chan struct{}
+	answersDone chan struct{}
+	closed      chan struct{}
+	closeErr    error
+	inLink      atomic.Int32
+	abandoned   atomic.Bool // Close stopped waiting for the link
+
+	// rep calls the application's logger, hookQ its OnTelegram
+	// callbacks, each on a goroutine of its own: the reader and the
+	// answer sender do not wait for them.
+	rep   *report.Reporter
+	hookQ *guard.Delivery[hookCall]
+}
+
+// hookCall is a telegram for one OnTelegram callback.
+type hookCall struct {
+	h func(Telegram)
+	t Telegram
+}
+
+// OnTelegramQueue bounds the telegrams waiting for the OnTelegram
+// callbacks, one per callback; one that finds it full is dropped and
+// counted (Stats.TelegramsDropped, Telegram.LostBefore).
+const OnTelegramQueue = 256
+
+// Stats is a client's accounting of the application code it calls, and
+// of what Close abandoned. It is read without calling the application.
+type Stats struct {
+	// ReportsDropped counts the log entries dropped: the logger's queue
+	// of 1024 was full, or Close stopped waiting for them.
+	ReportsDropped uint64
+	// TelegramsDropped counts the telegrams not given to an OnTelegram
+	// callback: the queue was full, or Close stopped waiting for them.
+	TelegramsDropped uint64
+	// Abandoned counts the calls of application code (the logger, an
+	// OnTelegram callback, the link's Receive or Send) that Close stopped
+	// waiting for and that have not returned yet.
+	Abandoned int
+}
+
+// Stats returns the client's Stats.
+func (c *Client) Stats() Stats {
+	st := Stats{ReportsDropped: c.rep.Dropped(), TelegramsDropped: c.hookQ.Dropped(), Abandoned: c.rep.Abandoned() + c.hookQ.Abandoned()}
+	if c.abandoned.Load() {
+		st.Abandoned += int(c.inLink.Load())
+	}
+	return st
 }
 
 // Option configures a Client.
@@ -145,7 +203,8 @@ func WithMaxPendingAnswers(n int) Option {
 // WithPriority sets the priority of the telegrams (default low).
 func WithPriority(p knx.Priority) Option { return func(c *Client) { c.prio = p } }
 
-// WithLogger sets the logger.
+// WithLogger sets the logger, which the client calls on its reporter
+// (knx.Logger).
 func WithLogger(l knx.Logger) Option {
 	return func(c *Client) {
 		if l != nil {
@@ -159,16 +218,24 @@ func New(link Link, opts ...Option) *Client {
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &Client{link: link, prio: knx.PriorityLow, logger: knx.NopLogger(), subs: map[*Subscription]struct{}{},
 		waiters: map[*waiter]struct{}{}, hooks: map[int]func(Telegram){}, done: make(chan struct{}), cancel: cancel,
-		maxAnswers: DefaultMaxPendingAnswers}
+		maxAnswers: DefaultMaxPendingAnswers, readerDone: make(chan struct{}), answersDone: make(chan struct{}), closed: make(chan struct{})}
 	for _, o := range opts {
 		o(c)
 	}
+	c.rep = report.New("client: ", c.logger, knx.NopMetrics{}, nil, nil)
+	c.rep.Start()
+	c.logger = c.rep.Logger()
+	c.hookQ = guard.NewDelivery("client.OnTelegram", OnTelegramQueue, func(x hookCall, lost uint64) {
+		x.t.LostBefore = lost
+		x.h(x.t)
+	}, func(fail *guard.Failure) { guard.Report(c.logger, fail) })
+	c.hookQ.Start()
 	c.answers = make(chan *cemi.LData, c.maxAnswers)
-	c.wg.Add(1)
 	go c.readLoop(ctx)
 	if c.secure != nil {
-		c.wg.Add(1)
 		go c.answerLoop(ctx)
+	} else {
+		close(c.answersDone)
 	}
 	return c
 }
@@ -205,15 +272,60 @@ func (c *Client) Err() error {
 	return c.err
 }
 
-// Close closes the link and ends the subscriptions.
+// Close closes the link and ends the subscriptions. It waits for the
+// reader and the answer sender to end, and for the OnTelegram callbacks
+// and log entries queued before, at most report.StopWait (1 s) for all:
+// a link whose Receive or Send does not return, or a callback that does
+// not, is abandoned then and counted (Stats.Abandoned); the subscriptions
+// end and Done is closed either way. Close may be called from an
+// OnTelegram callback: it returns after that bound. A second Close waits
+// for the first and returns nil.
 func (c *Client) Close() error {
-	var err error
+	first := false
 	c.once.Do(func() {
-		err = c.link.Close()
+		first = true
+		c.closeErr = c.link.Close()
 		c.cancel()
-		c.wg.Wait()
+		deadline := time.Now().Add(report.StopWait)
+		t := time.NewTimer(time.Until(deadline))
+		defer t.Stop()
+		for _, ch := range []chan struct{}{c.readerDone, c.answersDone} {
+			select {
+			case <-ch:
+			case <-t.C:
+				c.abandoned.Store(true)
+			}
+			if c.abandoned.Load() {
+				break
+			}
+		}
+		if c.abandoned.Load() {
+			c.stopReading()
+		}
+		c.hookQ.Stop(deadline)
+		c.rep.Stop(deadline)
+		close(c.closed)
 	})
-	return err
+	<-c.closed
+	if first {
+		return c.closeErr
+	}
+	return nil
+}
+
+// stopReading ends the subscriptions and closes done, once: when the
+// reader ends, or when Close stops waiting for it.
+func (c *Client) stopReading() {
+	c.doneOnce.Do(func() {
+		c.mu.Lock()
+		subs := c.subs
+		c.subs = map[*Subscription]struct{}{}
+		close(c.done)
+		c.mu.Unlock()
+		for s := range subs {
+			s.close()
+		}
+	})
 }
 
 // WriteOption configures a write, response or read.
@@ -432,16 +544,20 @@ func (c *Client) read(ctx context.Context, g knx.GroupAddress, first bool, opts 
 	}
 }
 
-// OnTelegram calls f, from the client's reader goroutine, for every group
-// telegram; it must not block. The returned function removes it.
+// OnTelegram calls f for every group telegram the client reads after f
+// was added. The returned function removes it.
 //
-// f may call the methods of the client that do not wait for a telegram
-// (Subscribe, OnTelegram, Err, Done, the returned function), but not
-// Close: Close waits for the reader, which is running f, so call it from
-// another goroutine. A read (GroupRead, GroupReadAll) or a Device request
-// made from f gets no answer while f runs. An f that does not return
-// normally is stopped there and logged at error level with its stack;
-// the reader goes on as if f had returned.
+// f runs on a goroutine of the client's own, one telegram after another
+// in order; the reader does not wait for it, so reads and Device
+// requests are answered while f runs. The telegrams wait in a queue of
+// OnTelegramQueue, one entry per callback; one that finds it full is not
+// given to that callback, counted (Stats.TelegramsDropped), and the next
+// telegram it gets says how many it missed (Telegram.LostBefore). f may
+// call the client's methods, Close included: Close waits for the
+// callbacks queued before it at most one second, then abandons them
+// (counted in Stats). An f that does not return normally is stopped there
+// and logged at error level with its stack; the client goes on as if f
+// had returned.
 func (c *Client) OnTelegram(f func(Telegram)) (remove func()) {
 	c.mu.Lock()
 	c.hookID++
@@ -580,7 +696,7 @@ func (c *Client) individual(ctx context.Context, ld *cemi.LData) {
 // within answerTimeout. It ends with the reader: on Close or when the
 // link failed.
 func (c *Client) answerLoop(ctx context.Context) {
-	defer c.wg.Done()
+	defer close(c.answersDone)
 	for {
 		select {
 		case <-ctx.Done():
@@ -589,8 +705,13 @@ func (c *Client) answerLoop(ctx context.Context) {
 			return
 		case res := <-c.answers:
 			sctx, cancel := context.WithTimeout(ctx, answerTimeout)
+			c.inLink.Add(1)
 			err := c.link.Send(sctx, res)
+			c.inLink.Add(-1)
 			cancel()
+			if ctx.Err() != nil {
+				return
+			}
 			if err != nil {
 				c.logger.Debugf("client: answer to %s: %v", knx.IndividualAddress(res.Destination), err)
 			}
@@ -664,19 +785,16 @@ func (c *Client) ownAddress() knx.IndividualAddress {
 }
 
 func (c *Client) readLoop(ctx context.Context) {
-	defer c.wg.Done()
-	defer func() {
-		c.mu.Lock()
-		subs := c.subs
-		c.subs = map[*Subscription]struct{}{}
-		close(c.done)
-		c.mu.Unlock()
-		for s := range subs {
-			s.close()
-		}
-	}()
+	defer close(c.readerDone)
+	defer c.stopReading()
 	for {
+		c.inLink.Add(1)
 		f, err := c.link.Receive(ctx)
+		c.inLink.Add(-1)
+		if err == nil && ctx.Err() != nil {
+			// Closed while Receive ran: nothing more is delivered.
+			return
+		}
 		if err != nil {
 			if !errors.Is(err, knx.ErrClosed) && !errors.Is(err, context.Canceled) {
 				c.mu.Lock()
@@ -752,11 +870,12 @@ func (c *Client) deliver(t Telegram) {
 	for _, s := range subs {
 		s.deliver(next())
 	}
-	// The application's code runs with no lock held; a call that does
-	// not return normally is logged and the reader goes on.
+	// The OnTelegram callbacks run on their own goroutine (hookQ), in
+	// order, off the reader: reads and Device requests are answered
+	// while one runs. A full queue drops the telegram for that callback,
+	// counted and announced (LostBefore).
 	for _, h := range hooks {
-		tc := next()
-		guard.Report(c.logger, guard.Run("client.OnTelegram", func() { h(tc) }))
+		c.hookQ.Send(hookCall{h: h, t: next()})
 	}
 }
 

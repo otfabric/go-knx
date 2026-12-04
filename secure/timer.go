@@ -51,8 +51,10 @@ type RoutingTimer struct {
 	t             *time.Timer
 	gen           uint64
 	stopped       bool
-	sending       sync.WaitGroup // notifies being sent from the notify timer
-	lastTx        uint64         // last value returned by Next
+	sending       int           // notifies being sent from the notify timer
+	idle          chan struct{} // closed when sending drops to 0 while Stop waits
+	abandoned     bool          // Stop stopped waiting for a notify being sent
+	lastTx        uint64        // last value returned by Next
 	txSeen        bool
 	seen          map[seenWrapper]struct{}
 }
@@ -364,21 +366,59 @@ func (r *RoutingTimer) expired(gen uint64, u *update) {
 	r.reschedule(nil)
 	// Counted while r.mu is held and the timer is not stopped, so Stop
 	// waits for this notify or finds none.
-	r.sending.Add(1)
+	r.sending++
 	r.mu.Unlock()
-	defer r.sending.Done()
+	defer func() {
+		r.mu.Lock()
+		if r.sending--; r.sending == 0 && r.idle != nil {
+			close(r.idle)
+			r.idle = nil
+		}
+		r.mu.Unlock()
+	}()
 	r.send(m)
 }
 
+// StopWait bounds how long Stop waits for a notify being sent.
+const StopWait = time.Second
+
 // Stop stops the notify timer and waits for a notify the timer is
-// sending: once it returns, the timer does not call the send function
-// again. It must not be called from the send function.
+// sending, at most StopWait: once it returns, the timer does not call the
+// send function again. A send function that has not returned by then is
+// abandoned (Abandoned); a send function that calls Stop waits that long.
 func (r *RoutingTimer) Stop() {
 	r.mu.Lock()
 	r.stopped = true
 	if r.t != nil {
 		r.t.Stop()
 	}
+	if r.sending == 0 {
+		r.mu.Unlock()
+		return
+	}
+	if r.idle == nil {
+		r.idle = make(chan struct{})
+	}
+	idle := r.idle
 	r.mu.Unlock()
-	r.sending.Wait()
+	t := time.NewTimer(StopWait)
+	defer t.Stop()
+	select {
+	case <-idle:
+	case <-t.C:
+		r.mu.Lock()
+		r.abandoned = r.sending > 0
+		r.mu.Unlock()
+	}
+}
+
+// Abandoned returns how many calls of the send function Stop stopped
+// waiting for that have not returned yet.
+func (r *RoutingTimer) Abandoned() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.abandoned {
+		return 0
+	}
+	return r.sending
 }

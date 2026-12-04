@@ -50,9 +50,9 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"reflect"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-knx"
@@ -64,6 +64,7 @@ import (
 	"github.com/otfabric/go-knx/internal/flowctl"
 	"github.com/otfabric/go-knx/internal/guard"
 	"github.com/otfabric/go-knx/internal/mcast"
+	"github.com/otfabric/go-knx/internal/report"
 	"github.com/otfabric/go-knx/internal/udp"
 	"github.com/otfabric/go-knx/knxnetip"
 	"github.com/otfabric/go-knx/mgmt"
@@ -144,6 +145,12 @@ type Server struct {
 	rsynced   chan struct{}        // closed when its synchronisation has ended
 	closing   chan struct{}
 	wg        sync.WaitGroup
+	// abandon is closed report.StopWait after Close began, or once the
+	// server's goroutines ended: the waits for application code (taps,
+	// devices, decisions) end then, and the calls in progress are
+	// abandoned, counted in calls.
+	abandon     chan struct{}
+	abandonOnce sync.Once
 
 	// ctx is cancelled by Close: the context of the decisions.
 	ctx    context.Context
@@ -171,8 +178,25 @@ type Server struct {
 	routingLanes *laneBudget
 	routes       map[netip.AddrPort]*lane
 
-	// rep calls the application's logger, metrics and event hook.
-	rep *reporter
+	// ownLanes is the budget of the lane that distributes the frames the
+	// server's own device repeats (janitor); lmu.
+	ownLanes *laneBudget
+	ownLane  *lane
+
+	// rep calls the application's logger and metrics, events its event
+	// hook (report.go); applog is the application's logger, guarded.
+	rep    *report.Reporter
+	events *guard.Delivery[Event]
+	applog knx.Logger
+	// calls counts the application calls Close abandoned.
+	calls guard.Calls
+	// discarded counts the routing indications discarded at their share
+	// since the reporter last logged them; lastDiscard is when it did
+	// (its goroutine only); later is set while a log waits for the next
+	// second.
+	discarded   atomic.Uint64
+	lastDiscard time.Time
+	later       atomic.Bool
 }
 
 // New returns a server; [Server.Start] or [Server.Serve] opens its
@@ -205,19 +229,22 @@ func New(opts ...Option) (*Server, error) {
 		return nil, invalid("WithSecureRouting needs WithRouting(true)")
 	}
 	o.metrics = guard.Metrics(o.metrics, o.logger)
-	s := &Server{o: o, usessions: map[uint16]*udpSession{}, conns: map[uint8]*tconn{}, tcpConns: map[*tcpConn]struct{}{}, taps: map[int]func(Telegram){}, closing: make(chan struct{}), rsynced: make(chan struct{}), startTime: time.Now(),
+	s := &Server{o: o, usessions: map[uint16]*udpSession{}, conns: map[uint8]*tconn{}, tcpConns: map[*tcpConn]struct{}{}, taps: map[int]func(Telegram){}, closing: make(chan struct{}), abandon: make(chan struct{}), rsynced: make(chan struct{}), startTime: time.Now(),
 		mon: !guard.IsNop(o.metrics), decidingBy: map[netip.Prefix]int{}, tunnelLanes: newLaneBudget(maxTunnelLanes), routingLanes: newLaneBudget(maxRoutingLanes), routes: map[netip.AddrPort]*lane{}}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.decisionTimeout, s.telegramTimeout = connectDecisionTimeout, telegramDecisionTimeout
-	// The application's logger, metrics and event hook are called by the
-	// reporter, so that no reader of the server waits for them.
-	s.rep = &reporter{log: o.logger, met: o.metrics, events: o.events, local: func() net.Addr { return net.UDPAddrFromAddrPort(s.Addr()) }}
-	if reflect.TypeOf(o.logger) != reflect.TypeOf(knx.NopLogger()) {
-		s.o.logger = reportLogger{s.rep}
-	}
-	if s.mon {
-		s.o.metrics = reportMetrics{s.rep}
-	}
+	// The application's logger and metrics are called by the reporter,
+	// its event hook by the event delivery, so that no goroutine of the
+	// server waits for them.
+	s.applog = o.logger
+	s.rep = report.New("server: ", o.logger, o.metrics, func() net.Addr { return net.UDPAddrFromAddrPort(s.Addr()) }, s.flushDiscards)
+	s.o.logger, s.o.metrics = s.rep.Logger(), s.rep.Metrics()
+	s.events = guard.NewDelivery("server.WithEvents", eventQueue, func(e Event, lost uint64) {
+		e.LostBefore = lost
+		o.events(e)
+	}, func(fail *guard.Failure) { guard.Report(s.o.logger, fail) })
+	s.ownLanes = newLaneBudget(1)
+	s.ownLane = &lane{own: true}
 	if o.routing {
 		s.flow = flowctl.New(o.routingRate)
 		s.flow.SetMaxPause(o.routingMaxPause)
@@ -251,11 +278,12 @@ func (s *Server) AddDevice(d *device.Device) {
 // f is called from the goroutine that distributes the telegram, which
 // waits for it: for a telegram of a tunnelling client or a routing sender
 // over UDP the goroutine that decides that connection's or sender's
-// telegrams (WithTelegramAuthorizer), never the UDP read loop; over TCP
-// the connection's goroutine; the janitor; or the caller of Send,
+// telegrams (WithTelegramAuthorizer), never the UDP read loop or the
+// janitor; over TCP the connection's goroutine; for the server's own
+// telegrams a goroutine of the server's own; or the caller of Send,
 // GroupWrite or Transmit. It may call the server's methods, the
-// returned function included, but not Close: Close waits for that
-// goroutine, so call it from another goroutine. Several goroutines may
+// returned function and Close included. Close waits for an f in progress
+// at most one second, then abandons it (counted in Stats). Several goroutines may
 // call f at the same time. An f that does not return normally (a panic,
 // runtime.Goexit) is stopped there and logged at error level with its
 // stack; the telegram is distributed as if f had returned.
@@ -352,9 +380,12 @@ func (s *Server) Start(ctx context.Context) error {
 		return knx.ErrClosed
 	}
 	s.main, s.disc = main, disc
-	// The reporter starts with the sockets, under s.mu: a Close that runs
-	// from here on stops it.
-	s.rep.start()
+	// The reporter and the event delivery start with the sockets, under
+	// s.mu: a Close that runs from here on stops them.
+	s.rep.Start()
+	if s.o.events != nil {
+		s.events.Start()
+	}
 	// TCP (core v2) on the same address and port as UDP.
 	if s.o.tcp && preTCP != nil {
 		s.tcpLn = preTCP
@@ -560,6 +591,10 @@ func (s *Server) Close() error {
 		rtimer.Stop()
 	}
 	close(s.closing)
+	// The application's code in progress has until the deadline to
+	// return; then it is abandoned.
+	deadline := time.Now().Add(report.StopWait)
+	grace := time.AfterFunc(report.StopWait, s.abandonCalls)
 	if ln != nil {
 		_ = ln.Close()
 	}
@@ -572,12 +607,21 @@ func (s *Server) Close() error {
 	if disc != nil {
 		_ = disc.Close()
 	}
+	// The server's goroutines end: none waits for application code past
+	// the deadline (s.abandon ends their waits; the calls they abandon
+	// are counted in s.calls).
 	s.wg.Wait()
-	// The reports of the server's goroutines are made before Close
-	// returns.
-	s.rep.stop()
+	grace.Stop()
+	s.abandonCalls()
+	// The events and reports of the server's goroutines are made before
+	// Close returns, within the same deadline; past it Close abandons
+	// them, counted (Stats).
+	s.stopReporting(deadline)
 	return nil
 }
+
+// abandonCalls ends the waits for application code.
+func (s *Server) abandonCalls() { s.abandonOnce.Do(func() { close(s.abandon) }) }
 
 func (s *Server) write(to netip.AddrPort, m knxnetip.Message) {
 	b, err := knxnetip.Marshal(m)
@@ -1384,9 +1428,11 @@ func (s *Server) janitor() {
 			s.disconnect(c, true, ReasonHeartbeat, fmt.Errorf("%w: no heartbeat for %v", knx.ErrConnectionLost, s.o.aliveTime))
 		}
 		s.expireSessions()
-		// The own device's transport layer: unacknowledged answers.
+		// The own device's transport layer: unacknowledged answers, which
+		// the server's own lane distributes (the janitor runs no code of
+		// the application).
 		for _, f := range s.mgmt.Repeat(time.Now()) {
-			s.distribute(Telegram{Origin: FromServer, Frame: f}, nil)
+			s.repeated(f)
 		}
 	}
 }
@@ -1408,7 +1454,7 @@ func (s *Server) Send(f *cemi.LData) error {
 	if f.Source == 0 {
 		f.Source = s.o.address
 	}
-	s.distribute(Telegram{Origin: FromServer, Frame: f}, nil)
+	s.distribute(Telegram{Origin: FromServer, Frame: f}, nil, true)
 	return nil
 }
 
@@ -1431,7 +1477,7 @@ func (s *Server) Transmit(d *device.Device, o *device.GroupObject, v any) error 
 	if err != nil || f == nil {
 		return err
 	}
-	s.distribute(Telegram{Origin: FromDevice, Frame: f}, nil)
+	s.distribute(Telegram{Origin: FromDevice, Frame: f}, nil, true)
 	return nil
 }
 
@@ -1447,7 +1493,11 @@ func (s *Server) closedErr() error {
 }
 
 // distribute delivers a telegram to everyone but its origin connection.
-func (s *Server) distribute(t Telegram, origin *tconn) {
+// With app, it is also given to the taps and the virtual devices: on a
+// goroutine that may run code of the application (a lane, a TCP
+// connection's, the caller of Send); without, on one that must not (the
+// UDP read loop, the janitor), when there was none to run.
+func (s *Server) distribute(t Telegram, origin *tconn, app bool) {
 	f := t.Frame
 	s.mu.Lock()
 	targets := make([]*tconn, 0, len(s.conns))
@@ -1456,19 +1506,26 @@ func (s *Server) distribute(t Telegram, origin *tconn) {
 			targets = append(targets, c)
 		}
 	}
-	devices := append([]*device.Device(nil), s.devices...)
-	taps := make([]func(Telegram), 0, len(s.taps))
-	for _, tap := range s.taps {
-		taps = append(taps, tap)
+	var devices []*device.Device
+	var taps []func(Telegram)
+	if app {
+		devices = append(devices, s.devices...)
+		taps = make([]func(Telegram), 0, len(s.taps))
+		for _, tap := range s.taps {
+			taps = append(taps, tap)
+		}
 	}
 	s.mu.Unlock()
 
 	// The application's code runs with no lock held; a call that does
-	// not return normally is logged and the telegram goes on.
+	// not return normally is logged and the telegram goes on. Close
+	// ends the waits for it (s.abandon), and a call it abandons is
+	// counted.
 	for _, tap := range taps {
 		tc := t
 		tc.Frame = f.Clone()
-		guard.Report(s.o.logger, guard.Run("server.Subscribe", func() { tap(tc) }))
+		fail, _ := guard.RunUntil("server.Subscribe", s.abandon, &s.calls, func() { tap(tc) })
+		guard.Report(s.o.logger, fail)
 	}
 	ind := f
 	if f.MsgCode != cemi.LDataInd {
@@ -1512,14 +1569,18 @@ func (s *Server) distribute(t Telegram, origin *tconn) {
 		// every telegram, devices or none.
 		var resps []*cemi.LData
 		in := ind
-		guard.Report(s.o.logger, guard.Run("device.Device.Handle", func() { resps = d.Handle(in) }))
+		fail, abandoned := guard.RunUntil("device.Device.Handle", s.abandon, &s.calls, func() { resps = d.Handle(in) })
+		if abandoned {
+			continue
+		}
+		guard.Report(s.o.logger, fail)
 		for _, resp := range resps {
-			s.distribute(Telegram{Origin: FromDevice, Frame: resp}, nil)
+			s.distribute(Telegram{Origin: FromDevice, Frame: resp}, nil, app)
 		}
 	}
 	// Remote device management of the server's own device.
 	for _, resp := range s.mgmt.Handle(ind) {
-		s.distribute(Telegram{Origin: FromServer, Frame: resp}, nil)
+		s.distribute(Telegram{Origin: FromServer, Frame: resp}, nil, app)
 	}
 }
 

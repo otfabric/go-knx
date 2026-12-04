@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"time"
 
+	"github.com/otfabric/go-knx"
 	"github.com/otfabric/go-knx/cemi"
 )
 
@@ -80,17 +81,19 @@ const (
 type lane struct {
 	src     netip.Prefix
 	routing bool
+	own     bool           // the lane of the server's own device's repetitions
 	from    netip.AddrPort // the routing sender
 	jobs    []laneJob      // waiting; s.lmu
 	state   laneState      // s.lmu
 }
 
 // laneJob is a telegram on a lane: ld from p, on connection c (nil for
-// routing).
+// routing); with own, a frame the server's own device repeats.
 type laneJob struct {
-	p  peer
-	c  *tconn
-	ld *cemi.LData
+	p   peer
+	c   *tconn
+	ld  *cemi.LData
+	own bool
 }
 
 // laneBudget is the budget of the tunnelling lanes or of the routing
@@ -109,6 +112,9 @@ func newLaneBudget(limit int) *laneBudget {
 
 // budget returns the budget of l.
 func (s *Server) budget(l *lane) *laneBudget {
+	if l.own {
+		return s.ownLanes
+	}
 	if l.routing {
 		return s.routingLanes
 	}
@@ -207,10 +213,13 @@ func (s *Server) runLane(l *lane) {
 		l.jobs[0] = laneJob{}
 		l.jobs = l.jobs[1:]
 		s.lmu.Unlock()
-		if j.c != nil {
-			j.c.deliver(j.p, j.ld)
-		} else {
-			s.route(j.p, j.ld)
+		switch {
+		case j.own:
+			s.distribute(Telegram{Origin: FromServer, Frame: j.ld}, nil, true)
+		case j.c != nil:
+			j.c.deliver(j.p, j.ld, true)
+		default:
+			s.route(j.p, j.ld, true)
 		}
 	}
 }
@@ -238,8 +247,8 @@ func (s *Server) endLane(l *lane) {
 
 // deliver decides ld, a telegram of the client of c from p, and
 // distributes and confirms it when it is allowed; refused, the client
-// gets a negative L_Data.con.
-func (c *tconn) deliver(p peer, ld *cemi.LData) {
+// gets a negative L_Data.con. app is distribute's.
+func (c *tconn) deliver(p peer, ld *cemi.LData, app bool) {
 	if err := c.s.authorizeTelegram(c, p, FromTunnel, ld); err != nil {
 		c.s.o.logger.Debugf("server: channel %d: telegram to %04X refused: %v", c.channel, ld.Destination, err)
 		c.confirm(ld, false)
@@ -249,7 +258,7 @@ func (c *tconn) deliver(p peer, ld *cemi.LData) {
 	// the network, so the devices have it when the client learns it was
 	// sent.
 	con := ld.Clone()
-	c.s.distribute(Telegram{Origin: FromTunnel, Channel: c.channel, Frame: ld}, c)
+	c.s.distribute(Telegram{Origin: FromTunnel, Channel: c.channel, Frame: ld}, c, app)
 	c.confirm(con, true)
 }
 
@@ -259,14 +268,16 @@ func (c *tconn) deliver(p peer, ld *cemi.LData) {
 // negative L_Data.con and an EventTelegramRefused.
 func (c *tconn) tunnelled(p peer, ld *cemi.LData) {
 	if c.tcp != nil {
-		c.deliver(p, ld)
+		c.deliver(p, ld, true)
 		return
 	}
 	queued, err := c.s.offLoop(c.lane, laneJob{p: p, c: c, ld: ld})
 	switch {
 	case queued:
 	case err == nil:
-		c.deliver(p, ld)
+		// No code of the application to run: on the read loop, which
+		// runs none (a tap or device added meanwhile has the next).
+		c.deliver(p, ld, false)
 	default:
 		c.s.o.metrics.OnDropped(net.UDPAddrFromAddrPort(p.addr), "telegram_decisions")
 		c.s.o.logger.Debugf("server: channel %d: telegram to %04X refused: %v", c.channel, ld.Destination, err)
@@ -280,13 +291,13 @@ func (c *tconn) tunnelled(p peer, ld *cemi.LData) {
 }
 
 // route decides ld, a routing indication from p, and distributes it when
-// it is allowed.
-func (s *Server) route(p peer, ld *cemi.LData) {
+// it is allowed. app is distribute's.
+func (s *Server) route(p peer, ld *cemi.LData, app bool) {
 	if err := s.authorizeTelegram(nil, p, FromRouting, ld); err != nil {
 		s.o.logger.Debugf("server: routing indication from %s to %04X refused: %v", p.addr, ld.Destination, err)
 		return
 	}
-	s.distribute(Telegram{Origin: FromRouting, Frame: ld}, nil)
+	s.distribute(Telegram{Origin: FromRouting, Frame: ld}, nil, app)
 }
 
 // routed takes ld, a routing indication from p: on the sender's lane when
@@ -306,11 +317,28 @@ func (s *Server) routed(p peer, ld *cemi.LData) {
 	switch {
 	case queued:
 	case err == nil:
-		s.route(p, ld)
+		s.route(p, ld, false)
 	default:
 		s.o.metrics.OnDropped(net.UDPAddrFromAddrPort(p.addr), "routing_decisions")
-		if s.rep.discarded.Add(1) == 1 {
-			s.rep.send(report{op: opFlush})
+		if s.discarded.Add(1) == 1 {
+			s.rep.Flush()
 		}
+	}
+}
+
+// repeated takes f, a frame the server's own device repeats (its
+// transport layer's answer that was not acknowledged), from the janitor:
+// on the server's own lane when there is code of the application to run,
+// otherwise at once. A repetition the lane cannot take is dropped and
+// counted (OnDropped "repetitions"); the device repeats it again.
+func (s *Server) repeated(f *cemi.LData) {
+	queued, err := s.offLoop(s.ownLane, laneJob{ld: f, own: true})
+	switch {
+	case queued:
+	case err == nil:
+		s.distribute(Telegram{Origin: FromServer, Frame: f}, nil, false)
+	default:
+		s.o.metrics.OnDropped(net.UDPAddrFromAddrPort(s.Addr()), "repetitions")
+		s.o.logger.Debugf("server: repetition of the device's answer to %s dropped: %v", knx.IndividualAddress(f.Destination), err)
 	}
 }

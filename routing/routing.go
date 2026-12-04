@@ -37,6 +37,7 @@ import (
 	"github.com/otfabric/go-knx/internal/flowctl"
 	"github.com/otfabric/go-knx/internal/guard"
 	"github.com/otfabric/go-knx/internal/mcast"
+	"github.com/otfabric/go-knx/internal/report"
 	"github.com/otfabric/go-knx/internal/udp"
 	"github.com/otfabric/go-knx/knxnetip"
 	"github.com/otfabric/go-knx/secure"
@@ -203,9 +204,9 @@ func WithLogger(l knx.Logger) Option {
 	}
 }
 
-// WithMetrics sets the metrics callbacks. A method that panics is
-// recovered and logged at error level; the connection goes on as if it
-// had returned.
+// WithMetrics sets the metrics callbacks, which the Conn calls on its
+// reporter (knx.Metrics). A method that panics is recovered and logged at
+// error level; the connection goes on as if it had returned.
 func WithMetrics(m knx.Metrics) Option {
 	return func(o *options) error {
 		if m != nil {
@@ -243,6 +244,28 @@ type Conn struct {
 	closing chan struct{}
 	once    sync.Once
 	wg      sync.WaitGroup
+
+	// rep calls the application's logger and metrics on a goroutine of
+	// its own: the reader and the timer do not wait for them.
+	rep *report.Reporter
+}
+
+// Stats is a Conn's accounting of the logger and metrics calls it makes
+// through its reporter, and of what Close abandoned. It is read without
+// calling the application.
+type Stats struct {
+	// ReportsDropped counts the calls of the logger and the metrics that
+	// were dropped: the reporter's queue of 1024 was full, or Close
+	// stopped waiting for them.
+	ReportsDropped uint64
+	// Abandoned counts the calls of the logger or the metrics that Close
+	// stopped waiting for and that have not returned yet.
+	Abandoned int
+}
+
+// Stats returns the Conn's Stats.
+func (c *Conn) Stats() Stats {
+	return Stats{ReportsDropped: c.rep.Dropped(), Abandoned: c.rep.Abandoned()}
 }
 
 // Listen joins the routing multicast group. With [WithSecure] it returns
@@ -288,11 +311,15 @@ func listen(ctx context.Context, opts ...Option) (*Conn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("routing: %w", err)
 	}
+	// From here on the logger and the metrics are called by the reporter.
+	rep := report.New("routing: ", o.logger, o.metrics, func() net.Addr { return net.UDPAddrFromAddrPort(group) }, nil)
+	rep.Start()
+	o.logger, o.metrics = rep.Logger(), rep.Metrics()
 	if ifIP.IsValid() {
 		_ = mcast.Configure(sock, &ifIP, o.loopback, o.ttl)
 	}
 	c := &Conn{o: o, sock: sock, group: group, flow: flowctl.New(o.rate), echoes: map[[32]byte]time.Time{}, turn: make(chan struct{}, 1),
-		inbound: make(chan cemi.Frame, o.queueSize), events: make(chan Event, 16), closing: make(chan struct{})}
+		inbound: make(chan cemi.Frame, o.queueSize), events: make(chan Event, 16), closing: make(chan struct{}), rep: rep}
 	c.flow.SetMaxPause(o.maxPause)
 	c.flow.SetMaxCount(o.maxCount)
 	if o.secure != nil {
@@ -654,6 +681,9 @@ func (c *Conn) Close() error {
 		}
 		_ = c.sock.Close()
 		c.wg.Wait()
+		// The reports made before are made before Close returns, within
+		// report.StopWait; past it Close abandons them, counted (Stats).
+		c.rep.Stop(time.Now().Add(report.StopWait))
 	})
 	return nil
 }

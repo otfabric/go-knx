@@ -37,6 +37,7 @@ import (
 	"github.com/otfabric/go-knx/cemi"
 	"github.com/otfabric/go-knx/internal/backoff"
 	"github.com/otfabric/go-knx/internal/guard"
+	"github.com/otfabric/go-knx/internal/report"
 	"github.com/otfabric/go-knx/internal/udp"
 	"github.com/otfabric/go-knx/knxnetip"
 )
@@ -88,6 +89,45 @@ type Conn struct {
 	done      chan struct{}
 	closeMu   sync.Once
 	wg        sync.WaitGroup
+
+	// rep calls the application's logger and metrics, states its state
+	// handler, each on a goroutine of its own: none of the Conn's
+	// goroutines (reader, heartbeat, supervisor) or its send turn waits
+	// for application code.
+	rep    *report.Reporter
+	states *guard.Delivery[stateChange]
+}
+
+// stateChange is a state and its cause, for the state handler.
+type stateChange struct {
+	s   knx.State
+	err error
+}
+
+// stateQueue bounds the state changes waiting for the state handler.
+const stateQueue = 16
+
+// Stats is a Conn's accounting of the application code it calls through
+// its reporter and state delivery, and of what Close abandoned. It is
+// read without calling the application.
+type Stats struct {
+	// ReportsDropped counts the calls of the logger and the metrics that
+	// were dropped: the reporter's queue of 1024 was full, or Close
+	// stopped waiting for them.
+	ReportsDropped uint64
+	// StatesDropped counts the state changes not given to the state
+	// handler: its queue of 16 was full, or Close stopped waiting for
+	// them. State returns the current state.
+	StatesDropped uint64
+	// Abandoned counts the calls of the logger, the metrics or the state
+	// handler that Close stopped waiting for and that have not returned
+	// yet.
+	Abandoned int
+}
+
+// Stats returns the Conn's Stats.
+func (c *Conn) Stats() Stats {
+	return Stats{ReportsDropped: c.rep.Dropped(), StatesDropped: c.states.Dropped(), Abandoned: c.rep.Abandoned() + c.states.Abandoned()}
 }
 
 type lostEvent struct {
@@ -204,8 +244,18 @@ func dial(ctx context.Context, addr string, opts ...Option) (*Conn, error) {
 		}
 		tr = st
 	}
+	// From here on the logger and the metrics are called by the
+	// reporter, the state handler by the state delivery.
+	rep := report.New("tunnel: ", o.logger, o.metrics, func() net.Addr { return net.UDPAddrFromAddrPort(server) }, nil)
+	rep.Start()
+	o.logger, o.metrics = rep.Logger(), rep.Metrics()
+	states := guard.NewDelivery("tunnel.WithStateHandler", stateQueue, func(v stateChange, _ uint64) { o.stateFunc(v.s, v.err) },
+		func(fail *guard.Failure) { guard.Report(o.logger, fail) })
+	if o.stateFunc != nil {
+		states.Start()
+	}
 	c := &Conn{
-		o: o, tr: tr, server: server, hpai: hpai,
+		o: o, tr: tr, server: server, hpai: hpai, rep: rep, states: states,
 		turn:     make(chan struct{}, 1),
 		featCh:   make(chan *knxnetip.TunnellingFeature, 4),
 		ackCh:    make(chan *knxnetip.TunnellingAck, 1),
@@ -313,10 +363,11 @@ func (c *Conn) setState(s knx.State, err error) {
 	changed := c.state != s
 	c.state = s
 	c.mu.Unlock()
-	if f := c.o.stateFunc; changed && f != nil {
-		// A handler that does not return normally (a panic,
-		// runtime.Goexit) is logged, and the Conn goes on.
-		guard.Report(c.o.logger, guard.Run("tunnel.WithStateHandler", func() { f(s, err) }))
+	if changed {
+		// The state delivery calls the handler, in order; a handler that
+		// does not return normally (a panic, runtime.Goexit) is logged,
+		// and the Conn goes on. After Close nothing is delivered.
+		c.states.Send(stateChange{s: s, err: err})
 	}
 }
 
@@ -1183,6 +1234,12 @@ func (c *Conn) shutdown(cause error) {
 		_ = c.tr.close()
 		c.wg.Wait()
 		c.setState(knx.StateClosed, cause)
+		// The state changes and reports made before are made before
+		// Close returns, within report.StopWait; past it Close abandons
+		// them, counted (Stats).
+		deadline := time.Now().Add(report.StopWait)
+		c.states.Stop(deadline)
+		c.rep.Stop(deadline)
 		close(c.done)
 	})
 	<-c.done

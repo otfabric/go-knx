@@ -387,7 +387,7 @@ type Logger interface {
 
 Logger is the logging interface accepted by the client and the server. Implement it to integrate any logging library.
 
-Logging is silent by default. Methods are invoked synchronously on the protocol path and must not block; a server's are invoked on its reporter goroutine instead, in order, off its readers (see server.WithEvents). A method that panics, or a panic in the formatting of a value it logs, is recovered and the entry dropped. A method that calls runtime.Goexit ends the goroutine of the library it runs on; the server replaces its reporter when that happens.
+Logging is silent by default. A tunnel, a routing link, a client and a server call the logger on a reporter of their own, as they call Metrics: in order, off their readers, timers and senders, behind a queue of 1024 that drops and counts (see Metrics). A method that panics, or a panic in the formatting of a value it logs, is recovered and the entry dropped. A method that calls runtime.Goexit ends the reporter's goroutine only. discovery calls the logger on the goroutine of the Search or Describe that logs.
 
 #### func NewSlogLogger
 
@@ -457,7 +457,7 @@ type Metrics interface {
 
 Metrics is an optional callback interface for observing connections and traffic of a tunnel, a routing link, a client or a server. A nil Metrics disables collection.
 
-The methods are called synchronously on the protocol path, possibly from several goroutines at once; implementations must be safe for concurrent use and must not block (increment a counter, send on a buffered channel). A server calls them on its reporter goroutine instead, in order, off its readers (see server.WithEvents). A method that panics is recovered and logged at error level, and the library goes on as if it had returned. A method that calls runtime.Goexit ends the goroutine of the library it runs on: the server replaces its reporter; elsewhere (a client's reader, a tunnel, a routing link) that goroutine ends.
+A tunnel, a routing link and a server call the methods on a reporter: a goroutine of their own that makes the calls one after another, in the order they were made, so that none of their readers, timers or senders waits for them. The calls wait in a queue of 1024; one that finds it full is dropped and counted, logged at warning level and reported as OnDropped with the reason "reports" once the reporter has caught up. Before the reporter starts and after Close has stopped it, the caller makes the call. Implementations must be safe for concurrent use. A method that panics is recovered and logged at error level, and the library goes on as if it had returned; a method that calls runtime.Goexit ends the reporter's goroutine only, and the reporter goes on on another. Close waits for the calls made before it at most one second, then abandons them, counted in the Stats of the type.
 
 With no Metrics configured (nil or NopMetrics), the library does not build the arguments of the per-frame methods.
 

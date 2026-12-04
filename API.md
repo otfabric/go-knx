@@ -45,8 +45,9 @@ connection's goroutine. The telegram decision runs, over UDP, on the lane
 of its tunnelling connection or routing sender, which takes their
 telegrams in order (4 wait besides the one decided; 16 lanes of each
 kind, 2 per source), with a deadline of 3 s; over TCP on the
-connection's goroutine. The logger, the metrics and the event hook run
-on the server's reporter, in order.
+connection's goroutine. The logger and the metrics run on the server's
+reporter, the event hook on a goroutine of its own with a queue of its
+own, each in order.
 Where each runs, what it holds, its context and what it grants:
 [SECURITY.md](SECURITY.md#decision-points); the events:
 [OBSERVABILITY.md](OBSERVABILITY.md#events).
@@ -94,7 +95,7 @@ Each subscription, `OnTelegram` callback and read of a `client.Client` gets its 
 
 ## Callbacks
 
-`client.Client.OnTelegram`, `server.Server.Subscribe` and `device.Device.OnChange` call the application on a goroutine of the library; they must not block. A callback may call the client's or server's methods except `Close`, which waits for that goroutine: call it from another one. In a client and a server, a callback that does not return normally is stopped there and logged at error level with its stack ([OBSERVABILITY.md](OBSERVABILITY.md#application-callbacks)).
+No reader, timer or sender of the library runs the application's code or waits for it. `client.Client.OnTelegram`, `tunnel.WithStateHandler` and `server.WithEvents` run on a goroutine of their type's own behind a bounded queue that drops and counts (`Stats()`, and `Telegram.LostBefore`, `Event.LostBefore` announce a gap); `knx.Logger` and `knx.Metrics` on the type's reporter; `server.Server.Subscribe` and `device.Device.OnChange` on the goroutine that distributes the telegram, never the read loop or the janitor. A callback may call its type's methods, `Close` included. `Close` waits for the callbacks in progress or queued before it at most one second (`report.StopWait`), then abandons them; `Stats().Abandoned` counts them until they return. A callback that does not return normally is stopped there and logged at error level with its stack ([OBSERVABILITY.md](OBSERVABILITY.md#application-callbacks)). `mgmt.Responder` calls its `Properties` with no lock held: one slow access holds up only its own request.
 
 ## Security
 

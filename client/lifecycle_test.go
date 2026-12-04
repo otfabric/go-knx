@@ -391,6 +391,7 @@ func TestCallbackCallsClient(t *testing.T) {
 	leak.Check(t)
 	c, l := newClient(t)
 	inner := make(chan client.Telegram, 1)
+	registered := make(chan struct{})
 	var once sync.Once
 	var remove func()
 	remove = c.OnTelegram(func(tg client.Telegram) {
@@ -416,12 +417,14 @@ func TestCallbackCallsClient(t *testing.T) {
 			if c.Link() == nil {
 				t.Error("Link() in a callback")
 			}
+			close(registered)
 		})
 	})
 	l.in <- wr(t, g1, apdu.GroupValue{Data: []byte{1}, Small: true})
+	recv(t, registered, "the first callback")
 	l.in <- wr(t, g1, apdu.GroupValue{Data: []byte{0}, Small: true})
-	// The callback registered inside the first one sees the second
-	// telegram: the reader went on.
+	// The callback registered inside the first one sees the telegram read
+	// after it was registered.
 	if tg := recv(t, inner, "the second telegram"); tg.Group != g1 {
 		t.Fatalf("telegram %+v", tg)
 	}
