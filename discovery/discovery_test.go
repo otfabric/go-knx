@@ -87,6 +87,27 @@ func answer[T knxnetip.Message](p *fakeknx.Peer, from int, reply func(d fakeknx.
 	return c
 }
 
+// panicLogger panics in every method.
+type panicLogger struct{}
+
+func (panicLogger) Debugf(string, ...any) { panic("logger") }
+func (panicLogger) Infof(string, ...any)  { panic("logger") }
+func (panicLogger) Warnf(string, ...any)  { panic("logger") }
+func (panicLogger) Errorf(string, ...any) { panic("logger") }
+
+// A logger that panics costs its entries and nothing else.
+func TestDescribeWithAPanickingLogger(t *testing.T) {
+	leak.Check(t)
+	s := startServer(t, server.WithName("describe me"))
+	dibs, err := discovery.Describe(ctx(t), s.Addr().String(), discovery.WithTimeout(time.Second), discovery.WithLogger(panicLogger{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d, ok := dibs.DeviceInfo(); !ok || d.Name != "describe me" {
+		t.Fatalf("DIBs %+v", dibs)
+	}
+}
+
 func TestDescribe(t *testing.T) {
 	leak.Check(t)
 	s := startServer(t, server.WithName("describe me"))

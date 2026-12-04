@@ -157,3 +157,22 @@ func (s *Server) runAcceptLoop(accept func() (*net.TCPConn, error)) {
 func (s *Server) runReadLoop(read func([]byte) (int, netip.AddrPort, error)) {
 	s.worker("UDP read loop", func() { s.readLoop(read) })
 }
+
+// A panic of the library on a worker is not contained: it reaches the
+// goroutine's top, with the worker's count in s.wg released.
+func TestWorkerDoesNotContainALibraryPanic(t *testing.T) {
+	s, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.wg.Add(1)
+	func() {
+		defer func() {
+			if p := recover(); p != "library" {
+				t.Fatalf("recovered %v, want the library's panic", p)
+			}
+		}()
+		s.worker("test", func() { panic("library") })
+	}()
+	s.wg.Wait()
+}

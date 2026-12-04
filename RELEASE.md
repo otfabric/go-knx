@@ -54,7 +54,10 @@ that goroutine. Still open: KNX-1, KNX-2, KNX-4, KNX-5, KNX-6.
   `TestCloseWhileAWorkerExits` (C10). At v0.17.0 a logger that panics
   (read loop, TCP connection) ends the test process, and the Goexit tests
   on the read loop and the janitor fail.
-- `internal/guard`: `TestLogger`.
+- `internal/guard`: `TestLogger`; `discovery`:
+  `TestDescribeWithAPanickingLogger`; `server`:
+  `TestWorkerDoesNotContainALibraryPanic` (a panic of the library itself
+  is not contained).
 
 ### Documentation
 
