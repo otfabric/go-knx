@@ -36,13 +36,17 @@ Every exported package, its main types, and how to construct, use and close them
 
 nil allows. A decision that panics, calls `runtime.Goexit`
 (`ErrDecisionFailed`) or allows after the server closed or its connection
-ended (`ErrDecisionEnded`) refuses. The connect decision runs, over UDP,
-on a goroutine of its own (at most 8 at a time, a further request refused
-with E_NO_MORE_CONNECTIONS), with a deadline of CONNECT_REQUEST_TIMEOUT
+ended (`ErrDecisionEnded`) refuses. Neither runs on the server's UDP read
+loop. The connect decision runs, over UDP, on a goroutine of its own (at
+most 8 at a time and 1 per source, a further request refused with
+E_NO_MORE_CONNECTIONS), with a deadline of CONNECT_REQUEST_TIMEOUT
 (10 s), after which it refuses without an answer; over TCP on the
-connection's goroutine. The telegram decision runs on the goroutine that
-read the frame, which for UDP is the server's one read loop: return
-quickly.
+connection's goroutine. The telegram decision runs, over UDP, on the lane
+of its tunnelling connection or routing sender, which takes their
+telegrams in order (4 wait besides the one decided; 16 lanes of each
+kind, 2 per source), with a deadline of 3 s; over TCP on the
+connection's goroutine. The logger, the metrics and the event hook run
+on the server's reporter, in order.
 Where each runs, what it holds, its context and what it grants:
 [SECURITY.md](SECURITY.md#decision-points); the events:
 [OBSERVABILITY.md](OBSERVABILITY.md#events).

@@ -112,12 +112,24 @@ on the library's goroutine, with their panics recovered.
 
 The server asks `WithConnectAuthorizer` after its own checks of a
 CONNECT_REQUEST and before it takes a channel: over UDP on a goroutine of
-its own, counted under `s.mu` (at most `maxConnectDecisions`, the next
-refused at once) and joined by `Close`, which then completes the request;
-over TCP on the connection's goroutine. Its context has the deadline
-CONNECT_REQUEST_TIMEOUT, past which its answer is discarded.
-`WithTelegramAuthorizer` runs on the goroutine that read the frame, after
-the sequence and source checks of a telegram and before `distribute`.
+its own, counted under `s.mu` (at most `maxConnectDecisions` and a
+source's share of them, `sourceOf` and `shareOf` in `server/lane.go`, the
+next refused at once) and joined by `Close`, which then completes the
+request; over TCP on the connection's goroutine. Its context has the
+deadline CONNECT_REQUEST_TIMEOUT, past which its answer is discarded.
+`WithTelegramAuthorizer` runs after the sequence and source checks of a
+telegram and before `distribute`: over UDP on a lane (`server/lane.go`),
+a goroutine per tunnelling connection or routing sender that takes their
+telegrams in order, counted under `s.lmu` in a budget per kind with a
+share per source (a lane past the share waits, refused only when the
+budget is full and its source has its share) and joined by `Close`; over
+TCP on the connection's goroutine. Without a decision, tap or device a
+telegram over UDP is distributed on the read loop unless its lane runs.
+Its context has a deadline of 3 s. The server's logger, metrics and
+event hook are called by the reporter (`server/report.go`): one goroutine,
+a bounded queue, the calls in order, drops counted; started with the
+sockets and drained at the end of `Close`. The UDP read loop calls no
+code of the application.
 Their context is the server's (cancelled by `Close`) or, for a telegram,
 the connection's (cancelled when it ends); after a decision allows, the
 server checks both again and refuses when either has ended. Every connection has an

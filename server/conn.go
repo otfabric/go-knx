@@ -73,6 +73,9 @@ type tconn struct {
 	lastSeen time.Time
 	infoOn   bool // tunnelling v2 interface feature info service
 
+	// lane takes the client's telegrams off the UDP read loop (lane.go).
+	lane *lane
+
 	queue     chan out
 	ackCh     chan ack
 	done      chan struct{}
@@ -211,17 +214,7 @@ func (c *tconn) onRequest(p peer, m *knxnetip.TunnellingRequest) {
 		c.confirm(ld, false)
 		return
 	}
-	if err := c.s.authorizeTelegram(c, p, FromTunnel, ld); err != nil {
-		c.s.o.logger.Debugf("server: channel %d: telegram to %04X refused: %v", c.channel, ld.Destination, err)
-		c.confirm(ld, false)
-		return
-	}
-	// Deliver first, then confirm: an L_Data.con says the telegram is on
-	// the network, so the devices have it when the client learns it was
-	// sent.
-	con := ld.Clone()
-	c.s.distribute(Telegram{Origin: FromTunnel, Channel: c.channel, Frame: ld}, c)
-	c.confirm(con, true)
+	c.tunnelled(p, ld)
 }
 
 // confirm turns con, the client's telegram, into its L_Data.con and

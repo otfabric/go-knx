@@ -391,7 +391,8 @@ func WithToolKey(k datasecure.Key) Option {
 	return func(o *options) error { o.toolKey = &k; return nil }
 }
 
-// WithLogger sets the logger.
+// WithLogger sets the logger. The server calls it from its reporter, off
+// its readers, as WithEvents says.
 func WithLogger(l knx.Logger) Option {
 	return func(o *options) error {
 		if l != nil {
@@ -401,7 +402,8 @@ func WithLogger(l knx.Logger) Option {
 	}
 }
 
-// WithMetrics sets the metrics callbacks. A method that panics is
+// WithMetrics sets the metrics callbacks. The server calls them from its
+// reporter, off its readers, as WithEvents says. A method that panics is
 // recovered and logged at error level; the server goes on as if it had
 // returned.
 func WithMetrics(m knx.Metrics) Option {

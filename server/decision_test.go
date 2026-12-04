@@ -498,10 +498,11 @@ func TestTelegramAuthorizerLateAfterClose(t *testing.T) {
 
 // TestTelegramAuthorizerBlockingHolds: while a decision blocks, the
 // telegram has no effect and the connection keeps its channel; the
-// decision gets the connection's context, which nothing cancels before
-// the connection ends.
+// decision gets a context of the connection's with a deadline, which
+// nothing cancels before it or the end of the connection.
 func TestTelegramAuthorizerBlockingHolds(t *testing.T) {
 	leak.Check(t)
+	server.SetTelegramDecisionTimeout(t, time.Hour)
 	release := make(chan struct{})
 	entered := make(chan context.Context, 1)
 	s, _ := start(t, server.WithTelegramAuthorizer(func(ctx context.Context, _ server.TelegramRequest) error {
@@ -518,8 +519,8 @@ func TestTelegramAuthorizerBlockingHolds(t *testing.T) {
 	if n := taps.Load(); n != 0 || dctx.Err() != nil {
 		t.Fatalf("while blocked: %d telegrams, context %v", n, dctx.Err())
 	}
-	if _, ok := dctx.Deadline(); ok {
-		t.Fatal("the decision has a deadline")
+	if _, ok := dctx.Deadline(); !ok {
+		t.Fatal("the decision has no deadline")
 	}
 	if conns := s.Connections(); len(conns) != 1 || conns[0].Channel != r.ch {
 		t.Fatalf("connections %+v", conns)

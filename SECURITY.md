@@ -150,12 +150,16 @@ what those allow. Neither replaces `WithSecure` or `WithToolKey`.
 - **Where it runs.** With no lock held. Over UDP on a goroutine of its
   own: the read loop goes on serving every other client, search,
   description and routing indication meanwhile. At most 8 decisions over
-  UDP run at a time; a CONNECT_REQUEST over UDP that comes while 8 are
-  decided is refused with E_NO_MORE_CONNECTIONS without asking (an
-  `EventConnectRefused`). Over TCP on the connection's own goroutine.
+  UDP run at a time, and 1 per source (see [Sources](#sources)); a
+  CONNECT_REQUEST over UDP that comes while 8 are decided, or while one
+  of its source is, is refused with E_NO_MORE_CONNECTIONS without asking
+  (an `EventConnectRefused`). Only decisions that have not returned
+  count: a host with several connections, ETS and a visualisation behind
+  one NAT for example, opens them one after another. Over TCP on the
+  connection's own goroutine.
 - **What it holds.** The request holds nothing of the server but its
-  place among the 8 (over UDP) or, over TCP, its TCP slot (tunnelling
-  addresses + 4). No channel or address is taken before the decision.
+  place among the 8 and its source's (over UDP) or, over TCP, its TCP
+  slot (tunnelling addresses + 4). No channel or address is taken before the decision.
   The client waits for its CONNECT_RESPONSE.
 - **Its context.** Its deadline is CONNECT_REQUEST_TIMEOUT (10 s) after
   the decision is called, when the client no longer waits for the
@@ -192,21 +196,39 @@ what those allow. Neither replaces `WithSecure` or `WithToolKey`.
 
 ### `server.WithTelegramAuthorizer`
 
-- **Where it runs.** On the goroutine that read the frame, with no lock
-  held: over UDP the server's one read loop (every UDP client, search,
-  description and routing indication waits for it), over TCP the
-  connection's own goroutine.
+- **Where it runs.** With no lock held, never on the UDP read loop. Over
+  UDP on a lane: a goroutine that decides and distributes the telegrams
+  of one tunnelling connection, or of one routing sender, in their
+  order, while the read loop goes on serving every other client, search,
+  description and routing indication. Over TCP on the connection's own
+  goroutine, which reads the connection's next frames once it returns.
 - **What it holds.** The connection keeps its channel and address; over
   UDP the request has already been acknowledged (TUNNELLING_ACK), and the
-  client waits for the L_Data.con (`tunnel.WithConfirm`). The client's
-  next requests wait in the socket. A routing indication holds nothing.
-- **Its context.** No deadline. Cancelled when the server closes and, for
-  a tunnel, when the connection ends (`CloseConnection`, a heartbeat
-  timeout, the end of its TCP connection or secure session).
-- **What ends a pending decision.** The server's Close and, for a tunnel,
-  the end of its connection. A decision that allows after either has
-  refused (`server.ErrDecisionEnded`): the telegram is not distributed.
-  An error, a panic or `runtime.Goexit` refuses.
+  client waits for the L_Data.con (`tunnel.WithConfirm`). Over UDP the
+  decision holds its lane: while it runs, 4 more telegrams of that
+  connection or sender wait on the lane, and the next one is refused at
+  once (a negative L_Data.con and an `EventTelegramRefused`; a routing
+  indication is discarded and counted, `OnDropped` "routing_decisions",
+  and logged at most once a second). At most 16 tunnelling lanes and 16
+  routing lanes run at a time, 2 of each per source. A lane past its
+  source's share, or past the 16, waits for its turn on its own 4
+  places; it is refused only when the 16 run and its source has its
+  share, so that a host with more connections than its share is served
+  one after another. Over TCP the client's next frames wait in the
+  connection.
+- **Its context.** Its deadline is 3 s after the decision is called, the
+  wait of a client for its L_Data.con (`tunnel.DefaultConfirmTimeout`).
+  Cancelled when the server closes and, for a tunnel, when the
+  connection ends (`CloseConnection`, a heartbeat timeout, the end of its
+  TCP connection or secure session).
+- **What ends a pending decision.** Its deadline, the server's Close and,
+  for a tunnel, the end of its connection. A decision that returns after
+  its deadline refuses, whatever it decided (`Event.Err` wraps
+  `context.DeadlineExceeded`); one that allows after one of the others
+  has refused (`server.ErrDecisionEnded`): the telegram is not
+  distributed. An error, a panic or `runtime.Goexit` refuses. A decision
+  that blocks holds its lane until it returns: the server cannot end the
+  callback.
 - **Its input.** `server.TelegramRequest`, a description: the origin
   (tunnel or routing), the connection's identifier and channel, the
   remote address (not authenticated), whether it came over KNX IP Secure
@@ -225,6 +247,25 @@ what those allow. Neither replaces `WithSecure` or `WithToolKey`.
 - **What it grants.** One telegram.
 - **Close from the decision.** As above: from another goroutine; the
   telegram is then refused.
+
+### Sources
+
+The shares above count by source: the IPv4 address, or the IPv6 /64, of
+the datagram or TCP connection. A source is a network address, not an
+identity. A UDP source can be forged, so a peer that forges many sources
+is held only by the budgets (8 connect decisions, 16 lanes of each kind),
+not by a share. Behind NAT every client has the NAT's address, so the
+share then holds all of them together; a host behind a NAT that needs
+more puts a limit per client in front of the server, or uses TCP or KNX
+IP Secure.
+
+### The logger, the metrics and the event hook
+
+Between `Start` and the end of `Close` the server calls them on its
+reporter, a goroutine of its own, in the order of the calls, never on a
+reader: one that blocks holds the reports after it, not the clients. The
+reports wait in a queue of 1024; past that they are dropped and counted
+(a warning and `OnDropped` "reports" once the reporter catches up).
 
 ### Facts
 
@@ -308,6 +349,14 @@ Two more queues are bounded and drop without a counter: the frames of a
 managed device waiting for a `client.Device` (32) and the responses
 waiting for a pending group read (16). The rate of datagrams per source
 address is not limited.
+
+| Decisions and reports of a server | Value | Set by | Enforced | Test |
+|---|---|---|---|---|
+| Connect decisions over UDP that run | 8, 1 per source | — | E_NO_MORE_CONNECTIONS without asking | server `TestConnectDecisionBudget`, `TestConnectDecisionShareOfOneSource` |
+| Telegram lanes over UDP that run | 16 tunnelling and 16 routing, 2 of each per source; further lanes wait while the 16 run and their source has less than its share, or their source has its share | — | past that a negative L_Data.con, or the indication discarded (`routing_decisions`) | server `TestTelegramDecisionKeepsOthersServed`, `TestRoutingDecisionKeepsOthersServed`, `TestTelegramShareRefusesNoOrdinaryTraffic` |
+| Telegrams waiting on a lane | 4 besides the one decided | — | a negative L_Data.con, or the indication discarded | the same |
+| Deadline of a connect and a telegram decision | 10 s and 3 s | — | a late decision refuses | server `TestConnectDecisionDeadline`, `TestTelegramDecisionDeadline` |
+| Reports to the logger, metrics and event hook | 1024 waiting | — | dropped and counted (`reports`) | server `TestObserversOffTheReadLoop` |
 
 ## Known limitations
 

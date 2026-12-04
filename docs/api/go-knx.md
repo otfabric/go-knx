@@ -387,7 +387,7 @@ type Logger interface {
 
 Logger is the logging interface accepted by the client and the server. Implement it to integrate any logging library.
 
-Logging is silent by default. Methods are invoked synchronously on the protocol path and must not block. A method that panics, or a panic in the formatting of a value it logs, is recovered and the entry dropped. A method that calls runtime.Goexit ends the goroutine of the library it runs on; the server replaces its read loops, accept loop, janitor and senders when that happens, and ends only the connection of a TCP goroutine.
+Logging is silent by default. Methods are invoked synchronously on the protocol path and must not block; a server's are invoked on its reporter goroutine instead, in order, off its readers (see server.WithEvents). A method that panics, or a panic in the formatting of a value it logs, is recovered and the entry dropped. A method that calls runtime.Goexit ends the goroutine of the library it runs on; the server replaces its reporter when that happens.
 
 #### func NewSlogLogger
 
@@ -457,7 +457,7 @@ type Metrics interface {
 
 Metrics is an optional callback interface for observing connections and traffic of a tunnel, a routing link, a client or a server. A nil Metrics disables collection.
 
-The methods are called synchronously on the protocol path, possibly from several goroutines at once; implementations must be safe for concurrent use and must not block (increment a counter, send on a buffered channel). A method that panics is recovered and logged at error level, and the library goes on as if it had returned. A method that calls runtime.Goexit ends the goroutine of the library it runs on: the server replaces its read loops, accept loop, janitor and senders, and ends only the connection of a TCP goroutine; elsewhere (a client's reader, a tunnel, a routing link) that goroutine ends.
+The methods are called synchronously on the protocol path, possibly from several goroutines at once; implementations must be safe for concurrent use and must not block (increment a counter, send on a buffered channel). A server calls them on its reporter goroutine instead, in order, off its readers (see server.WithEvents). A method that panics is recovered and logged at error level, and the library goes on as if it had returned. A method that calls runtime.Goexit ends the goroutine of the library it runs on: the server replaces its reporter; elsewhere (a client's reader, a tunnel, a routing link) that goroutine ends.
 
 With no Metrics configured (nil or NopMetrics), the library does not build the arguments of the per-frame methods.
 

@@ -31,3 +31,15 @@ func SetConnectDecisionTimeout(t interface{ Cleanup(func()) }, d time.Duration) 
 // MaxConnectDecisions is the number of connect decisions over UDP that run
 // at the same time.
 const MaxConnectDecisions = maxConnectDecisions
+
+// SetTelegramDecisionTimeout sets the deadline of the telegram decisions
+// of the servers made after it, until the test ends.
+func SetTelegramDecisionTimeout(t interface{ Cleanup(func()) }, d time.Duration) {
+	old := telegramDecisionTimeout
+	telegramDecisionTimeout = d
+	t.Cleanup(func() { telegramDecisionTimeout = old })
+}
+
+// LaneWaiting is the number of telegrams that wait on a lane for the one
+// it decides.
+const LaneWaiting = laneWaiting

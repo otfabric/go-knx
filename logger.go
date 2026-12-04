@@ -14,12 +14,12 @@ import (
 // Implement it to integrate any logging library.
 //
 // Logging is silent by default. Methods are invoked synchronously on the
-// protocol path and must not block. A method that panics, or a panic in
-// the formatting of a value it logs, is recovered and the entry dropped.
-// A method that calls runtime.Goexit ends the goroutine of the library it
-// runs on; the server replaces its read loops, accept loop, janitor and
-// senders when that happens, and ends only the connection of a TCP
-// goroutine.
+// protocol path and must not block; a server's are invoked on its
+// reporter goroutine instead, in order, off its readers (see
+// server.WithEvents). A method that panics, or a panic in the formatting
+// of a value it logs, is recovered and the entry dropped. A method that
+// calls runtime.Goexit ends the goroutine of the library it runs on; the
+// server replaces its reporter when that happens.
 type Logger interface {
 	Debugf(format string, args ...any)
 	Infof(format string, args ...any)

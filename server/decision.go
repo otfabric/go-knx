@@ -283,9 +283,11 @@ type Event struct {
 //
 // It runs with no lock held: over UDP on a goroutine of its own, so that
 // the read loop goes on serving the other clients, at most 8 at a time
-// (a CONNECT_REQUEST over UDP that comes while 8 are decided is refused
-// with E_NO_MORE_CONNECTIONS without asking); over TCP on the
-// connection's own goroutine. ctx is cancelled when the server closes
+// and 1 per source (an IPv4 address, or an IPv6 /64, of the datagram: a
+// UDP source can be forged, and behind NAT it is the NAT's); a
+// CONNECT_REQUEST over UDP that comes while 8 are decided, or one of its
+// source, is refused with E_NO_MORE_CONNECTIONS without asking. Over TCP
+// it runs on the connection's own goroutine. ctx is cancelled when the server closes
 // and, over TCP, when the TCP connection closes; its deadline is
 // CONNECT_REQUEST_TIMEOUT (10 s) after it is called, when the client no
 // longer waits for the answer. A decision that returns after its
@@ -317,14 +319,25 @@ func WithConnectAuthorizer(a ConnectAuthorizer) Option {
 // EventTelegramAllowed or EventTelegramRefused. Telegrams of the server
 // itself (Send, GroupWrite, Transmit) and of its devices are not asked.
 //
-// It runs on the goroutine that read the frame, with no lock held: over
-// UDP the server's one read loop, which every UDP client, search,
-// description and routing indication waits for meanwhile; over TCP the
-// connection's own. ctx is cancelled when the server closes and, for a
-// tunnel, when the connection ends; it has no deadline. While it runs,
-// the connection keeps its channel and address, the request has been
-// acknowledged (TUNNELLING_ACK over UDP), and the client waits for the
-// L_Data.con. It grants one telegram. A decision that calls Close
+// It runs with no lock held. Over UDP it runs off the read loop, which
+// goes on serving every other client meanwhile: on a goroutine that takes
+// the telegrams of one tunnelling connection, or of one routing sender,
+// in their order. While it decides one, 4 more wait; a further L_Data.req
+// gets a negative L_Data.con at once, and a further routing indication is
+// discarded and counted (Metrics.OnDropped "routing_decisions"). At most
+// 16 tunnelling connections and 16 routing senders are decided at the
+// same time, 2 of each per source (an IPv4 address, or an IPv6 /64: a
+// UDP source can be forged, and behind NAT it is the NAT's); past that a
+// telegram is refused or discarded in the same way. Over TCP it runs on
+// the connection's own goroutine, which reads the connection's next
+// frames once it returns. ctx is cancelled when the server closes and,
+// for a tunnel, when the connection ends; its deadline is 3 s after it is
+// called, the wait of a client for its L_Data.con. A decision that
+// returns after its deadline refuses, whatever it decided (an
+// EventTelegramRefused whose Err wraps context.DeadlineExceeded). While it
+// runs, the connection keeps its channel and address, the request has
+// been acknowledged (TUNNELLING_ACK over UDP), and the client waits for
+// the L_Data.con. It grants one telegram. A decision that calls Close
 // refuses: Close waits for it (call Close from another goroutine).
 func WithTelegramAuthorizer(a TelegramAuthorizer) Option {
 	return func(o *options) error { o.telegramAuth = a; return nil }
@@ -333,28 +346,31 @@ func WithTelegramAuthorizer(a TelegramAuthorizer) Option {
 // WithEvents sets a hook for the server's security-relevant facts
 // (Event): connections opened, refused and ended, the authentication of
 // secure sessions, sessions and TCP connections refused at a limit, and
-// the decisions of the decision points. f is called synchronously on the
-// goroutine that established the fact, with no lock held, in the order of
-// the facts of that goroutine: the read loop (UDP), the goroutine of a
-// connect decision over UDP, a TCP connection's goroutine, the janitor
-// (timeouts), a connection's sender, or the caller of Close and
-// CloseConnection. f must return at once: what that
-// goroutine serves waits for it, and over UDP that is every UDP client.
-// An application that forwards events elsewhere owns the queue and its
-// bound. f gets a copy: what it changes changes nothing. An f that does
-// not return normally is stopped there and logged at error level, and
-// the server goes on as if it had returned.
+// the decisions of the decision points. While the server runs (from Start
+// to the end of Close), f is called on a goroutine of the server's own,
+// the reporter, which also calls the logger and the metrics, one call
+// after another in the order they were made, with no lock held: no
+// reader of the server waits for it. The reports wait in a queue of 1024;
+// when it is full, a report is dropped and counted, and the reporter logs
+// how many at warning level and calls Metrics.OnDropped with the reason
+// "reports" once it has caught up. Close returns after the reports made
+// before it. Outside Start and Close, f is called on the goroutine that
+// established the fact. f gets a copy: what it changes changes nothing.
+// An f that does not return normally is stopped there and logged at error
+// level, and the server goes on as if it had returned. An f that calls
+// Close waits for itself: call Close from another goroutine.
 func WithEvents(f func(Event)) Option {
 	return func(o *options) error { o.events = f; return nil }
 }
 
 // emit reports an event; s.mu must not be held.
 func (s *Server) emit(e Event) {
-	f := s.o.events
-	if f == nil {
+	if s.o.events == nil {
 		return
 	}
-	guard.Report(s.o.logger, guard.Run("server.WithEvents", func() { f(e) }))
+	if !s.rep.send(report{op: opEvent, event: &e}) {
+		s.rep.event(e)
+	}
 }
 
 // decide runs a decision of the application: its error, or
@@ -412,6 +428,10 @@ func (s *Server) authorizeConnect(p peer, req ConnectRequest) error {
 	return nil
 }
 
+// errTelegramDecisionLate is the refusal of a telegram decision that
+// returned after its deadline.
+var errTelegramDecisionLate = fmt.Errorf("server: the telegram decision returned after %v: %w", telegramDecisionTimeout, context.DeadlineExceeded)
+
 // authorizeTelegram asks the TelegramAuthorizer, if any, about f from p
 // (on connection c, nil for routing) and reports the decision; nil
 // allows. A decision that allows after the server closed or c ended
@@ -423,16 +443,21 @@ func (s *Server) authorizeTelegram(c *tconn, p peer, origin Origin, f *cemi.LDat
 	}
 	user, authed := p.secured()
 	req := TelegramRequest{Origin: origin, Remote: p.addr, Secure: authed, User: user, Frame: f.Clone()}
-	ctx := s.ctx
+	parent := s.ctx
 	e := Event{Remote: p.addr, TCP: p.tcp != nil, Secure: authed, User: user, Origin: origin, Session: p.session()}
 	if c != nil {
-		req.Conn, req.Channel, ctx = c.id, c.channel, c.ctx
+		req.Conn, req.Channel, parent = c.id, c.channel, c.ctx
 		e.Conn, e.Channel, e.ConnectionKind = c.id, c.channel, c.kind
 	} else if s.rtimer != nil {
 		req.Secure, e.Secure = true, true
 	}
+	ctx, cancel := context.WithTimeout(parent, s.telegramTimeout)
+	defer cancel()
 	err := s.decide("server.TelegramAuthorizer", func() error { return a(ctx, req) })
-	if err == nil && (s.ctx.Err() != nil || (c != nil && c.ctx.Err() != nil)) {
+	switch {
+	case parent.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded):
+		err = errTelegramDecisionLate
+	case err == nil && (s.ctx.Err() != nil || (c != nil && c.ctx.Err() != nil)):
 		err = ErrDecisionEnded
 	}
 	e.Kind, e.Frame, e.Err = EventTelegramAllowed, f.Clone(), err

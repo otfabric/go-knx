@@ -11,12 +11,12 @@ import "net"
 // The methods are called synchronously on the protocol path, possibly from
 // several goroutines at once; implementations must be safe for concurrent
 // use and must not block (increment a counter, send on a buffered
-// channel). A method that panics is recovered and logged at error level,
-// and the library goes on as if it had returned. A method that calls
-// runtime.Goexit ends the goroutine of the library it runs on: the server
-// replaces its read loops, accept loop, janitor and senders, and ends only
-// the connection of a TCP goroutine; elsewhere (a client's reader, a
-// tunnel, a routing link) that goroutine ends.
+// channel). A server calls them on its reporter goroutine instead, in
+// order, off its readers (see server.WithEvents). A method that panics is
+// recovered and logged at error level, and the library goes on as if it
+// had returned. A method that calls runtime.Goexit ends the goroutine of
+// the library it runs on: the server replaces its reporter; elsewhere (a
+// client's reader, a tunnel, a routing link) that goroutine ends.
 //
 // With no Metrics configured (nil or NopMetrics), the library does not
 // build the arguments of the per-frame methods.

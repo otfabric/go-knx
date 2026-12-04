@@ -50,6 +50,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"reflect"
 	"runtime/debug"
 	"sync"
 	"time"
@@ -151,11 +152,27 @@ type Server struct {
 	mon    bool   // metrics are configured: build the per-frame arguments
 
 	// deciding counts the CONNECT_REQUESTs over UDP whose ConnectAuthorizer
-	// has not returned; s.mu. At maxConnectDecisions the next is refused.
-	deciding int
-	// decisionTimeout is the deadline of a connect decision
-	// (connectDecisionTimeout when the server was made).
+	// has not returned, decidingBy those of each source; s.mu. At
+	// maxConnectDecisions, or a source's share of them, the next is
+	// refused.
+	deciding   int
+	decidingBy map[netip.Prefix]int
+	// decisionTimeout and telegramTimeout are the deadlines of a connect
+	// and a telegram decision (connectDecisionTimeout and
+	// telegramDecisionTimeout when the server was made).
 	decisionTimeout time.Duration
+	telegramTimeout time.Duration
+
+	// The lanes that decide and distribute telegrams off the UDP read
+	// loop (lane.go); lmu. tunnelLanes and routingLanes are their
+	// budgets; routes are the lanes of the routing senders.
+	lmu          sync.Mutex
+	tunnelLanes  *laneBudget
+	routingLanes *laneBudget
+	routes       map[netip.AddrPort]*lane
+
+	// rep calls the application's logger, metrics and event hook.
+	rep *reporter
 }
 
 // New returns a server; [Server.Start] or [Server.Serve] opens its
@@ -189,9 +206,18 @@ func New(opts ...Option) (*Server, error) {
 	}
 	o.metrics = guard.Metrics(o.metrics, o.logger)
 	s := &Server{o: o, usessions: map[uint16]*udpSession{}, conns: map[uint8]*tconn{}, tcpConns: map[*tcpConn]struct{}{}, taps: map[int]func(Telegram){}, closing: make(chan struct{}), rsynced: make(chan struct{}), startTime: time.Now(),
-		mon: !guard.IsNop(o.metrics)}
+		mon: !guard.IsNop(o.metrics), decidingBy: map[netip.Prefix]int{}, tunnelLanes: newLaneBudget(maxTunnelLanes), routingLanes: newLaneBudget(maxRoutingLanes), routes: map[netip.AddrPort]*lane{}}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
-	s.decisionTimeout = connectDecisionTimeout
+	s.decisionTimeout, s.telegramTimeout = connectDecisionTimeout, telegramDecisionTimeout
+	// The application's logger, metrics and event hook are called by the
+	// reporter, so that no reader of the server waits for them.
+	s.rep = &reporter{log: o.logger, met: o.metrics, events: o.events, local: func() net.Addr { return net.UDPAddrFromAddrPort(s.Addr()) }}
+	if reflect.TypeOf(o.logger) != reflect.TypeOf(knx.NopLogger()) {
+		s.o.logger = reportLogger{s.rep}
+	}
+	if s.mon {
+		s.o.metrics = reportMetrics{s.rep}
+	}
 	if o.routing {
 		s.flow = flowctl.New(o.routingRate)
 		s.flow.SetMaxPause(o.routingMaxPause)
@@ -223,8 +249,11 @@ func (s *Server) AddDevice(d *device.Device) {
 // network; it must not block. The returned function removes it.
 //
 // f is called from the goroutine that distributes the telegram, which
-// waits for it: a reader of the server, its janitor, or the caller of
-// Send, GroupWrite or Transmit. It may call the server's methods, the
+// waits for it: for a telegram of a tunnelling client or a routing sender
+// over UDP the goroutine that decides that connection's or sender's
+// telegrams (WithTelegramAuthorizer), never the UDP read loop; over TCP
+// the connection's goroutine; the janitor; or the caller of Send,
+// GroupWrite or Transmit. It may call the server's methods, the
 // returned function included, but not Close: Close waits for that
 // goroutine, so call it from another goroutine. Several goroutines may
 // call f at the same time. An f that does not return normally (a panic,
@@ -323,6 +352,9 @@ func (s *Server) Start(ctx context.Context) error {
 		return knx.ErrClosed
 	}
 	s.main, s.disc = main, disc
+	// The reporter starts with the sockets, under s.mu: a Close that runs
+	// from here on stops it.
+	s.rep.start()
 	// TCP (core v2) on the same address and port as UDP.
 	if s.o.tcp && preTCP != nil {
 		s.tcpLn = preTCP
@@ -541,6 +573,9 @@ func (s *Server) Close() error {
 		_ = disc.Close()
 	}
 	s.wg.Wait()
+	// The reports of the server's goroutines are made before Close
+	// returns.
+	s.rep.stop()
 	return nil
 }
 
@@ -765,11 +800,7 @@ func (s *Server) handle(p peer, m knxnetip.Message) {
 			return
 		}
 		if ld, ok := f.(*cemi.LData); ok && ld.MsgCode == cemi.LDataInd {
-			if err := s.authorizeTelegram(nil, p, FromRouting, ld); err != nil {
-				s.o.logger.Debugf("server: routing indication from %s to %04X refused: %v", from, ld.Destination, err)
-				return
-			}
-			s.distribute(Telegram{Origin: FromRouting, Frame: ld}, nil)
+			s.routed(p, ld)
 		}
 	case *knxnetip.RoutingBusy:
 		// Without routing the controller is nil and nothing is paused.
@@ -1032,39 +1063,57 @@ func (s *Server) onConnect(p peer, m *knxnetip.ConnectRequest) {
 	}
 	if s.o.connectAuth == nil || p.tcp != nil {
 		// No decision, or one on the TCP connection's own goroutine.
-		s.decideConnect(p, m, req)
+		s.decideConnect(p, m, req, func() {})
 		return
 	}
 	// Over UDP the decision runs on a goroutine of its own, so that the
 	// read loop goes on serving every other client meanwhile; at most
-	// maxConnectDecisions at a time.
+	// maxConnectDecisions at a time, and a source's share of them.
+	src := sourceOf(from)
 	s.mu.Lock()
-	busy := s.deciding >= maxConnectDecisions
-	if !busy {
+	var busy error
+	switch n := s.decidingBy[src]; {
+	case s.deciding >= maxConnectDecisions:
+		busy = errConnectDecisionsBusy
+	case n >= shareOf(maxConnectDecisions):
+		busy = fmt.Errorf("server: %d connect decisions in progress from %s", n, src)
+	default:
 		s.deciding++
+		s.decidingBy[src]++
 		s.wg.Add(1)
 	}
 	s.mu.Unlock()
-	if busy {
-		ev.Err = errConnectDecisionsBusy
+	if busy != nil {
+		ev.Err = busy
 		s.o.logger.Debugf("server: connect from %s refused: %v", from, ev.Err)
 		refuse(knxnetip.StatusNoMoreConnections)
 		return
 	}
 	go func() {
 		defer s.wg.Done()
-		defer func() {
-			s.mu.Lock()
-			s.deciding--
-			s.mu.Unlock()
-		}()
-		s.decideConnect(p, m, req)
+		// The places are given back when the ConnectAuthorizer returns,
+		// before the answer: a client that opens its next connection once
+		// it has the answer finds its source's place free.
+		var once sync.Once
+		release := func() {
+			once.Do(func() {
+				s.mu.Lock()
+				s.deciding--
+				if s.decidingBy[src]--; s.decidingBy[src] <= 0 {
+					delete(s.decidingBy, src)
+				}
+				s.mu.Unlock()
+			})
+		}
+		defer release()
+		s.decideConnect(p, m, req, release)
 	}()
 }
 
 // decideConnect asks the ConnectAuthorizer about the CONNECT_REQUEST m of
-// p, whose server checks passed, and opens the connection it allows.
-func (s *Server) decideConnect(p peer, m *knxnetip.ConnectRequest, req ConnectRequest) {
+// p, whose server checks passed, and opens the connection it allows. It
+// calls decided when the decision has returned, before it answers.
+func (s *Server) decideConnect(p peer, m *knxnetip.ConnectRequest, req ConnectRequest, decided func()) {
 	from := p.addr
 	ctrl := reply(m.Control, from)
 	if p.tcp != nil {
@@ -1074,7 +1123,9 @@ func (s *Server) decideConnect(p peer, m *knxnetip.ConnectRequest, req ConnectRe
 	kind := req.Kind
 	ev, refuse := s.connectRefusal(p, m)
 	ev.ConnectionKind = kind
-	if err := s.authorizeConnect(p, req); err != nil {
+	err := s.authorizeConnect(p, req)
+	decided()
+	if err != nil {
 		ev.Err = err
 		if errors.Is(err, ErrDecisionEnded) || errors.Is(err, errConnectDecisionLate) {
 			// The server or the client's transport is gone, or the client
@@ -1255,7 +1306,7 @@ func (s *Server) newConn(kind ConnectionKind, ch uint8, addr knx.IndividualAddre
 	s.lastID++
 	user, authed := p.secured()
 	c := &tconn{s: s, kind: kind, id: s.lastID, channel: ch, addr: addr, ctrl: ctrl, data: data, remote: p.addr, tcp: p.tcp, us: p.us, secure: authed, user: user,
-		lastSeen: time.Now(), queue: make(chan out, s.o.queueSize), ackCh: make(chan ack, 1), done: make(chan struct{})}
+		lastSeen: time.Now(), queue: make(chan out, s.o.queueSize), ackCh: make(chan ack, 1), done: make(chan struct{}), lane: &lane{src: sourceOf(p.addr)}}
 	c.ctx, c.cancel = context.WithCancel(s.ctx)
 	return c
 }

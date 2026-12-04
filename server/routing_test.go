@@ -123,9 +123,8 @@ func TestRoutingOutbound(t *testing.T) {
 	for v := range 6 {
 		_ = s.GroupWrite(ga, apdu.GroupValue{Data: []byte{byte(v)}})
 	}
-	if d := dropped(); d < 2 {
-		t.Fatalf("dropped %d of a burst of 6 with a queue of 2", d)
-	}
+	// The drops are reported by the server's reporter, after the fact.
+	eventually(t, "the drops of a burst of 6 with a queue of 2", func() bool { return dropped() >= 2 })
 	eventually(t, "queued indications", func() bool { return sent()+dropped() == 8 })
 	if d := time.Since(start); d < 150*time.Millisecond {
 		t.Fatalf("%d queued indications sent within %v at 10/s", sent()-2, d)

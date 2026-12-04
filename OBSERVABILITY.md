@@ -37,15 +37,27 @@ goes on. `knx.Logger` runs there too: a panic in one of its methods, or
 in the formatting of a value it logs, is recovered and the entry dropped,
 without a log line, since the logger that failed is the one it would go
 to. `runtime.Goexit` in a `knx.Metrics` or `knx.Logger` method ends that
-goroutine: the server replaces its UDP read loops, TCP accept loop,
-janitor, routing sender and per-connection senders, logging the exit, and
-a TCP connection's goroutine ends only that connection
-([LIMITATIONS.md](LIMITATIONS.md#decision-points)).
+goroutine ([LIMITATIONS.md](LIMITATIONS.md#decision-points)).
+
+A server calls its `knx.Logger`, its `knx.Metrics` and its `WithEvents`
+hook on its reporter: one goroutine of the server's own, which makes the
+calls one after another in the order the server made them, from `Start`
+to the end of `Close` (before and after, the caller makes them). No
+reader of the server waits for them: the UDP read loop, which serves
+every UDP client, runs no code of the application. The calls wait in a
+queue of 1024; when it is full a call is dropped and counted, and once
+the reporter has caught up it logs how many at warning level and calls
+`OnDropped` with the reason `reports`. `Close` returns after the calls
+made before it. A `runtime.Goexit` on the reporter ends that goroutine;
+the server starts another, which logs the exit and goes on with the
+queue. The `TelegramAuthorizer`, `Subscribe` and the virtual devices run
+over UDP on a lane of the connection or routing sender
+([SECURITY.md](SECURITY.md#decision-points)).
 
 ## Metrics
 
 `knx.Metrics` (embed `knx.NopMetrics`) is called synchronously on the
-protocol path. With no metrics configured (nil or `NopMetrics`), the
+protocol path, a server's on its reporter (above). With no metrics configured (nil or `NopMetrics`), the
 library does not build the address arguments of the per-frame methods, so
 an unset `Metrics` adds no allocation to a frame: server
 `TestRequestAllocationBudgetUnset` pins the allocations of a tunnelled
@@ -80,15 +92,14 @@ schema or exporter.
   source can be forged). `User` is verified when `Secure` is set (the
   session's authentication); for `EventAuthenticationFailed` it is the
   user the client claimed.
-- **Delivery.** Synchronous, on the goroutine that established the fact,
-  with no lock held and in that goroutine's order: the read loop for UDP
-  (every UDP client waits for the hook meanwhile), the goroutine of a
-  connect decision over UDP, a TCP connection's goroutine, the janitor for timeouts, a connection's sender for missing
-  acknowledgements, the caller of `Close` and `CloseConnection`. The hook
-  must return at once. The library owns no queue: an application that
-  forwards events elsewhere owns the queue, its bound and its drop count.
-  The hook gets its own copy; what it changes changes nothing, and a hook
-  that does not return normally is logged and changes no outcome.
+- **Delivery.** On the server's reporter (above), with no lock held, in
+  the order the server established the facts, after the fact: a
+  CONNECT_RESPONSE, an L_Data.con or a DISCONNECT_REQUEST may reach the
+  client before the hook sees its event. No reader waits for the hook. An
+  event that finds the reporter's queue of 1024 full is dropped and
+  counted (`reports`). The hook gets its own copy; what it changes
+  changes nothing, and a hook that does not return normally is logged
+  and changes no outcome.
 
 | Kind | Stage it reports | Keys | Other fields |
 |---|---|---|---|
@@ -118,6 +129,9 @@ The `reason` of `OnDropped` is one of these constant strings
 | `foreign_source` | tunnel | a datagram from another address than the server's |
 | `unknown_channel` | server | a tunnelling or device configuration request for a channel that does not exist, or from another endpoint than its client's |
 | `routing_rate` | server | the routing send queue is full: the rate or a ROUTING_BUSY holds it |
+| `telegram_decisions` | server | a tunnelling client's telegram over UDP that its connection's lane could not take: 4 wait for the one decided, or the 16 lanes run and its source has its share (a negative L_Data.con) |
+| `routing_decisions` | server | a routing indication that its sender's lane could not take, as above; discarded, and logged at warning level at most once a second with the count |
+| `reports` | server | calls to the logger, metrics or event hook dropped because the reporter's queue was full; `remote` is the server's address |
 | `source_address` | server | a secure tunnel's telegram with another source than the tunnel's address |
 | `session_replaced` | server | a secure session or TCP connection that had not authenticated, replaced when all were taken |
 | `session` | server, routing | a SECURE_WRAPPER of a session the server does not have, or from another address than the session's; in secure routing, a wrapper with a session identifier |

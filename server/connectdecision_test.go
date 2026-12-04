@@ -100,62 +100,6 @@ func TestConnectDecisionKeepsTunnelsServed(t *testing.T) {
 	}
 }
 
-// C5: with every connect decision over UDP taken, the next CONNECT_REQUEST
-// is refused with E_NO_MORE_CONNECTIONS at once, without asking the
-// ConnectAuthorizer; the read loop serves meanwhile, and once the
-// decisions return the next request is asked again.
-func TestConnectDecisionBudget(t *testing.T) {
-	leak.Check(t)
-	h := newHeldDecisions()
-	ev := newEvents()
-	s, _ := start(t, server.WithConnectAuthorizer(h.decide), server.WithEvents(ev.hook))
-	h.releaseAtEnd(t)
-	h.hold.Store(true)
-
-	held := make([]*raw, server.MaxConnectDecisions)
-	for i := range held {
-		held[i] = newRaw(t, s)
-		held[i].p.Send(held[i].srv, &knxnetip.ConnectRequest{Control: held[i].p.HPAI(), Data: held[i].p.HPAI(), CRI: knxnetip.TunnelCRI(knxnetip.TunnelLinkLayer)})
-		recv(t, h.entered, "a decision")
-	}
-
-	next := newRaw(t, s)
-	begun := time.Now()
-	if resp := next.connect(knxnetip.TunnelCRI(knxnetip.TunnelLinkLayer)); resp.Status != knxnetip.StatusNoMoreConnections {
-		t.Fatalf("connect with every decision taken: %s, want %s", resp.Status, knxnetip.StatusNoMoreConnections)
-	}
-	if d := time.Since(begun); d >= wait {
-		t.Fatalf("the refusal took %v", d)
-	}
-	if n := h.asked.Load(); n != server.MaxConnectDecisions {
-		t.Fatalf("the ConnectAuthorizer was asked %d times, want %d", n, server.MaxConnectDecisions)
-	}
-	if e := ev.wait(t, server.EventConnectRefused); e.Status != knxnetip.StatusNoMoreConnections || e.Err == nil || e.Remote != next.p.Addr() {
-		t.Fatalf("event %+v", e)
-	}
-	if friendlyName(t, s) == "" {
-		t.Fatal("no description with every decision taken")
-	}
-
-	// The decisions return: two get the server's two tunnelling addresses,
-	// the others E_NO_MORE_CONNECTIONS; the budget is free again.
-	close(h.release)
-	granted := 0
-	for _, r := range held {
-		if resp, _ := fakeknx.Expect[*knxnetip.ConnectResponse](r.p, wait); resp.Status == knxnetip.StatusNoError {
-			granted++
-		}
-	}
-	if granted != 2 {
-		t.Fatalf("%d connections granted, want 2", granted)
-	}
-	h.hold.Store(false)
-	before := h.asked.Load()
-	if resp := next.connect(knxnetip.TunnelCRI(knxnetip.TunnelLinkLayer)); resp.Status != knxnetip.StatusNoMoreConnections || h.asked.Load() != before+1 {
-		t.Fatalf("connect after the decisions: %s, asked %d times more", resp.Status, h.asked.Load()-before)
-	}
-}
-
 // C7: a connect decision's context ends at CONNECT_REQUEST_TIMEOUT; an
 // allow returned after it is not answered and opens no connection, and the
 // client's next request is decided and answered on its own.
@@ -233,5 +177,23 @@ func TestConnectDecisionDeadline(t *testing.T) {
 				t.Fatalf("%d connections, want 1", n)
 			}
 		})
+	}
+}
+
+// A host opens its tunnelling connections one after another, each once
+// the previous one is answered, through a ConnectAuthorizer: none is
+// refused. Its share of the connect decisions counts decisions that have
+// not returned, not connections. A guard that passes at v0.17.1 too.
+func TestConnectShareRefusesNoConnectionsOneAfterAnother(t *testing.T) {
+	leak.Check(t)
+	const conns = 4
+	s, _ := start(t, server.WithTunnelAddresses(addrs(conns)...), server.WithConnectAuthorizer(func(context.Context, server.ConnectRequest) error { return nil }))
+	for i := range conns {
+		if resp := newRaw(t, s).connect(knxnetip.TunnelCRI(knxnetip.TunnelLinkLayer)); resp.Status != knxnetip.StatusNoError {
+			t.Fatalf("connection %d of the host: %s", i+1, resp.Status)
+		}
+	}
+	if n := len(s.Connections()); n != conns {
+		t.Fatalf("%d connections, want %d", n, conns)
 	}
 }

@@ -5,6 +5,133 @@ it computes the version, tags it and publishes this file's section of
 that version as the release notes. Add the section, headed exactly
 `## vX.Y.Z` and closed by a line `---`, before running it.
 
+## v0.18.0
+
+**Date:** 2026-12-04
+**Previous release:** v0.17.1
+
+## Summary
+
+The server's UDP read loop, which serves every UDP client, no longer
+runs code of the application. Telegram decisions, `Subscribe` and the
+virtual devices run over UDP on a goroutine per tunnelling connection or
+routing sender, in order, within a budget and a share per source, with a
+deadline. The logger, the metrics and the event hook run on a goroutine
+of the server's own, in order, behind a bounded queue. The connect
+decision over UDP gets a share per source. With these,
+[GHSA-w843-v5vc-fv3r](https://github.com/otfabric/go-knx/security/advisories/GHSA-w843-v5vc-fv3r)
+is closed in v0.18.0. No API changes; no dependency changes; the policy
+pin stays at 1.7. A minor release: the goroutine that calls the
+application, and when, changes (Breaking).
+
+Policy 1.8 findings ([gap assessment](https://github.com/otfabric/engineering/blob/main/audit/reviews/policy-1.8/go-knx.md)):
+
+- **Closed for the server's UDP read loop:** KNX-1: decisions, events,
+  taps, device handlers, the metrics and the logger no longer run on it.
+  Open for the janitor (taps and device handlers of its telegrams run
+  there; its logger, metrics and events are on the reporter) and the
+  client's reader (`OnTelegram`).
+- **Closed for the server:** KNX-3: the server's logger and metrics run
+  on its reporter, which the server replaces after a Goexit. The client,
+  tunnel, routing link and discovery still call them on their own
+  goroutines.
+- **Open:** KNX-2, KNX-4, KNX-5, KNX-6.
+
+## Changes
+
+### Breaking
+
+- **The server's `knx.Logger`, `knx.Metrics` and `WithEvents` hook are
+  called on the server's reporter**, one goroutine, in the order the
+  server made the calls, from `Start` to the end of `Close`; before, on
+  the goroutine that established the fact, the UDP read loop included.
+  An event or metric now follows the fact: a client may have the
+  CONNECT_RESPONSE or L_Data.con before the hook sees its event. When the
+  reporter's queue of 1024 is full a call is dropped and counted (a
+  warning and `OnDropped` "reports"). `Close` returns after the calls
+  made before it. Who notices: an application or test that reads its
+  metrics or events right after an answer from the server without
+  waiting for them, one that relied on the hook running before the
+  answer, and a hook so slow that more than 1024 calls wait.
+- **Over UDP, the `TelegramAuthorizer`, `Subscribe` and the virtual
+  devices' handlers run on a lane**: a goroutine per tunnelling
+  connection or routing sender that takes their telegrams in order; before,
+  on the read loop. Without a decision, tap or device nothing changes. A
+  lane takes 4 telegrams besides the one it decides; at most 16 lanes of
+  each kind run, 2 per source (an IPv4 address or an IPv6 /64), and a
+  lane past its source's share or past the 16 waits for its turn. A
+  telegram is refused only when its lane is full, or when the 16 run and
+  its source has its share: a tunnel's L_Data.req gets a negative
+  L_Data.con (an `EventTelegramRefused`; `OnDropped`
+  "telegram_decisions"), a routing indication is discarded (`OnDropped`
+  "routing_decisions", logged at most once a second). Who notices: a
+  client that sends more than 5 telegrams without waiting for their
+  L_Data.con while its decision takes time; a tap or device handler that
+  assumed the read loop's goroutine; the order of telegrams of different
+  connections, which is no longer the order the read loop read them in.
+- **A telegram decision has a deadline of 3 s** (a tunnelling client's
+  wait for its L_Data.con), over UDP and TCP; one that returns later
+  refuses, whatever it decided (`Event.Err` wraps
+  `context.DeadlineExceeded`). Before, it had none. Who notices: a
+  `TelegramAuthorizer` that takes longer.
+- **The connect decision over UDP has a share per source**: one pending
+  decision per source among the 8; a further CONNECT_REQUEST from that
+  source while its decision is pending is refused with
+  E_NO_MORE_CONNECTIONS without asking. Established connections do not
+  count. Who notices: a host, or the clients behind one NAT, that sends
+  CONNECT_REQUESTs at once while a decision takes time.
+- **No option restores the old behaviour.** Calling the application on
+  the read loop is what let one slow callback hold every UDP client: an
+  option for it would bring that back.
+
+### Fixed
+
+- A `TelegramAuthorizer`, tap or device handler that blocks over UDP
+  holds its own connection's or routing sender's telegrams, not the read
+  loop: other tunnels' telegrams, heartbeats, connects, searches and
+  descriptions are served meanwhile.
+- A logger, metrics method or event hook that blocks holds the reports
+  after it, not the server's clients.
+- A source holds at most its share of the connect decisions over UDP and
+  of the telegram lanes; a host with more tunnelling connections than its
+  share sends on all of them without a refusal while the budget has room.
+- A telegram decision that returns after its deadline grants nothing.
+
+### Tests
+
+- `server`: `TestTelegramDecisionKeepsOthersServed` (C1, C5, order),
+  `TestRoutingDecisionKeepsOthersServed` (C1, C5, order, discards),
+  `TestTelegramDecisionDeadline` (C7, over UDP and TCP),
+  `TestObserversOffTheReadLoop` (C1) and
+  `TestConnectDecisionShareOfOneSource` (C5) each fail at v0.17.1.
+  `TestReportsDropped` and `TestSourceOf` test the reporter's queue and
+  the source of an address. Two guards that pass at v0.17.1 too:
+  `TestTelegramShareRefusesNoOrdinaryTraffic` (a host with 4 tunnels
+  sending at once through a quick decision gets no refusal) and
+  `TestConnectShareRefusesNoConnectionsOneAfterAnother` (a host opens 4
+  connections one after another through a decision). A connect
+  decision's places are given back when it returns, before the answer.
+- `TestConnectDecisionBudget` fills the budget from 8 sources, since one
+  source now holds one decision; `TestTelegramAuthorizerBlockingHolds`
+  expects the decision's deadline.
+
+### Documentation
+
+- `knx.Logger`, `knx.Metrics`, `server.WithConnectAuthorizer`,
+  `server.WithTelegramAuthorizer`, `server.WithEvents`,
+  `server.WithLogger`, `server.WithMetrics`, `server.Server.Subscribe`;
+  SECURITY.md (decision points, sources: a UDP source can be forged and
+  behind NAT it is the NAT's), LIMITATIONS.md, OBSERVABILITY.md (the
+  reporter; `telegram_decisions`, `routing_decisions`, `reports`),
+  API.md, ARCHITECTURE.md, TESTING.md.
+
+## Verification
+
+- `make check`.
+- gorelease against v0.17.1: no API changes.
+
+---
+
 ## v0.17.1
 
 **Date:** 2026-12-04

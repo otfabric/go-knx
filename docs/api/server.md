@@ -286,7 +286,7 @@ func WithConnectAuthorizer(a ConnectAuthorizer) Option
 
 WithConnectAuthorizer sets a decision point for every CONNECT\_REQUEST (tunnelling, busmonitor and device management, over UDP and TCP, in a secure session or not). The server asks it after its own checks (the protocol of the endpoints, the connection type and layer, on a secure server the authenticated session and the management user) and before it takes a channel and an address; it can only refuse what those allow. nil allows; an error refuses with a CONNECT\_RESPONSE whose status is the one a \*knxnetip.StatusError in the error carries (any but E\_NO\_ERROR), else E\_AUTHORISATION\_ERROR. A decision that panics or calls runtime.Goexit refuses (ErrDecisionFailed), and so does one that allows after the server closed or after the TCP connection or secure session of the request ended (ErrDecisionEnded). Each refusal is an EventConnectRefused.
 
-It runs with no lock held: over UDP on a goroutine of its own, so that the read loop goes on serving the other clients, at most 8 at a time (a CONNECT\_REQUEST over UDP that comes while 8 are decided is refused with E\_NO\_MORE\_CONNECTIONS without asking); over TCP on the connection's own goroutine. ctx is cancelled when the server closes and, over TCP, when the TCP connection closes; its deadline is CONNECT\_REQUEST\_TIMEOUT (10 s) after it is called, when the client no longer waits for the answer. A decision that returns after its deadline refuses, whatever it decided, without an answer (an EventConnectRefused whose Err wraps context.DeadlineExceeded). While it runs, the request holds nothing of the server but its place among the 8 (over UDP) or its TCP slot. What it allows is the connection, for its life: the server does not ask again. The grant ends with the connection (EventDisconnected); CloseConnection ends it. Close waits for the decisions that run: a decision that calls Close refuses, and Close waits for it (call Close from another goroutine).
+It runs with no lock held: over UDP on a goroutine of its own, so that the read loop goes on serving the other clients, at most 8 at a time and 1 per source (an IPv4 address, or an IPv6 /64, of the datagram: a UDP source can be forged, and behind NAT it is the NAT's); a CONNECT\_REQUEST over UDP that comes while 8 are decided, or one of its source, is refused with E\_NO\_MORE\_CONNECTIONS without asking. Over TCP it runs on the connection's own goroutine. ctx is cancelled when the server closes and, over TCP, when the TCP connection closes; its deadline is CONNECT\_REQUEST\_TIMEOUT (10 s) after it is called, when the client no longer waits for the answer. A decision that returns after its deadline refuses, whatever it decided, without an answer (an EventConnectRefused whose Err wraps context.DeadlineExceeded). While it runs, the request holds nothing of the server but its place among the 8 (over UDP) or its TCP slot. What it allows is the connection, for its life: the server does not ask again. The grant ends with the connection (EventDisconnected); CloseConnection ends it. Close waits for the decisions that run: a decision that calls Close refuses, and Close waits for it (call Close from another goroutine).
 
 #### func WithConnectionAliveTime
 
@@ -310,7 +310,7 @@ WithDiscovery sets whether the server joins the multicast group and answers sear
 func WithEvents(f func(Event)) Option
 ```
 
-WithEvents sets a hook for the server's security-relevant facts (Event): connections opened, refused and ended, the authentication of secure sessions, sessions and TCP connections refused at a limit, and the decisions of the decision points. f is called synchronously on the goroutine that established the fact, with no lock held, in the order of the facts of that goroutine: the read loop (UDP), the goroutine of a connect decision over UDP, a TCP connection's goroutine, the janitor (timeouts), a connection's sender, or the caller of Close and CloseConnection. f must return at once: what that goroutine serves waits for it, and over UDP that is every UDP client. An application that forwards events elsewhere owns the queue and its bound. f gets a copy: what it changes changes nothing. An f that does not return normally is stopped there and logged at error level, and the server goes on as if it had returned.
+WithEvents sets a hook for the server's security-relevant facts (Event): connections opened, refused and ended, the authentication of secure sessions, sessions and TCP connections refused at a limit, and the decisions of the decision points. While the server runs (from Start to the end of Close), f is called on a goroutine of the server's own, the reporter, which also calls the logger and the metrics, one call after another in the order they were made, with no lock held: no reader of the server waits for it. The reports wait in a queue of 1024; when it is full, a report is dropped and counted, and the reporter logs how many at warning level and calls Metrics.OnDropped with the reason "reports" once it has caught up. Close returns after the reports made before it. Outside Start and Close, f is called on the goroutine that established the fact. f gets a copy: what it changes changes nothing. An f that does not return normally is stopped there and logged at error level, and the server goes on as if it had returned. An f that calls Close waits for itself: call Close from another goroutine.
 
 #### func WithIndividualAddress
 
@@ -342,7 +342,7 @@ WithListenAddr sets the UDP address to listen on (default ":3671").
 func WithLogger(l knx.Logger) Option
 ```
 
-WithLogger sets the logger.
+WithLogger sets the logger. The server calls it from its reporter, off its readers, as WithEvents says.
 
 #### func WithMAC
 
@@ -358,7 +358,7 @@ WithMAC sets the MAC address announced in DEVICE\_INFO.
 func WithMetrics(m knx.Metrics) Option
 ```
 
-WithMetrics sets the metrics callbacks. A method that panics is recovered and logged at error level; the server goes on as if it had returned.
+WithMetrics sets the metrics callbacks. The server calls them from its reporter, off its readers, as WithEvents says. A method that panics is recovered and logged at error level; the server goes on as if it had returned.
 
 #### func WithMulticastGroup
 
@@ -500,7 +500,7 @@ func WithTelegramAuthorizer(a TelegramAuthorizer) Option
 
 WithTelegramAuthorizer sets a decision point for every telegram that reaches the virtual network from outside: each L\_Data.req a tunnelling client sends, and with routing each routing indication from the multicast group. The server asks it after its own checks (sequence number, frame format, on a secure tunnel the source address) and before the telegram reaches anything: the other clients, the virtual devices, Subscribe, the remote management of the server's own device and the multicast group. The virtual devices' flags apply after it; it can only refuse. nil allows; an error refuses: the tunnel's client gets a negative L\_Data.con, a routing indication is discarded. A decision that panics or calls runtime.Goexit refuses (ErrDecisionFailed), and so does one that allows after the server closed or, for a tunnel, after the connection ended (ErrDecisionEnded). Each decision is an EventTelegramAllowed or EventTelegramRefused. Telegrams of the server itself (Send, GroupWrite, Transmit) and of its devices are not asked.
 
-It runs on the goroutine that read the frame, with no lock held: over UDP the server's one read loop, which every UDP client, search, description and routing indication waits for meanwhile; over TCP the connection's own. ctx is cancelled when the server closes and, for a tunnel, when the connection ends; it has no deadline. While it runs, the connection keeps its channel and address, the request has been acknowledged (TUNNELLING\_ACK over UDP), and the client waits for the L\_Data.con. It grants one telegram. A decision that calls Close refuses: Close waits for it (call Close from another goroutine).
+It runs with no lock held. Over UDP it runs off the read loop, which goes on serving every other client meanwhile: on a goroutine that takes the telegrams of one tunnelling connection, or of one routing sender, in their order. While it decides one, 4 more wait; a further L\_Data.req gets a negative L\_Data.con at once, and a further routing indication is discarded and counted (Metrics.OnDropped "routing\_decisions"). At most 16 tunnelling connections and 16 routing senders are decided at the same time, 2 of each per source (an IPv4 address, or an IPv6 /64: a UDP source can be forged, and behind NAT it is the NAT's); past that a telegram is refused or discarded in the same way. Over TCP it runs on the connection's own goroutine, which reads the connection's next frames once it returns. ctx is cancelled when the server closes and, for a tunnel, when the connection ends; its deadline is 3 s after it is called, the wait of a client for its L\_Data.con. A decision that returns after its deadline refuses, whatever it decided (an EventTelegramRefused whose Err wraps context.DeadlineExceeded). While it runs, the connection keeps its channel and address, the request has been acknowledged (TUNNELLING\_ACK over UDP), and the client waits for the L\_Data.con. It grants one telegram. A decision that calls Close refuses: Close waits for it (call Close from another goroutine).
 
 #### func WithToolKey
 
@@ -616,10 +616,19 @@ type Server struct {
 	// metrics are configured: build the per-frame arguments
 
 	// deciding counts the CONNECT_REQUESTs over UDP whose ConnectAuthorizer
-	// has not returned; s.mu. At maxConnectDecisions the next is refused.
+	// has not returned, decidingBy those of each source; s.mu. At
+	// maxConnectDecisions, or a source's share of them, the next is
+	// refused.
 
-	// decisionTimeout is the deadline of a connect decision
-	// (connectDecisionTimeout when the server was made).
+	// decisionTimeout and telegramTimeout are the deadlines of a connect
+	// and a telegram decision (connectDecisionTimeout and
+	// telegramDecisionTimeout when the server was made).
+
+	// The lanes that decide and distribute telegrams off the UDP read
+	// loop (lane.go); lmu. tunnelLanes and routingLanes are their
+	// budgets; routes are the lanes of the routing senders.
+
+	// rep calls the application's logger, metrics and event hook.
 
 }
 ```
@@ -714,7 +723,7 @@ func (s *Server) Subscribe(f func(Telegram)) (cancel func())
 
 Subscribe calls f, synchronously, for every telegram on the virtual network; it must not block. The returned function removes it.
 
-f is called from the goroutine that distributes the telegram, which waits for it: a reader of the server, its janitor, or the caller of Send, GroupWrite or Transmit. It may call the server's methods, the returned function included, but not Close: Close waits for that goroutine, so call it from another goroutine. Several goroutines may call f at the same time. An f that does not return normally (a panic, runtime.Goexit) is stopped there and logged at error level with its stack; the telegram is distributed as if f had returned.
+f is called from the goroutine that distributes the telegram, which waits for it: for a telegram of a tunnelling client or a routing sender over UDP the goroutine that decides that connection's or sender's telegrams (WithTelegramAuthorizer), never the UDP read loop; over TCP the connection's goroutine; the janitor; or the caller of Send, GroupWrite or Transmit. It may call the server's methods, the returned function included, but not Close: Close waits for that goroutine, so call it from another goroutine. Several goroutines may call f at the same time. An f that does not return normally (a panic, runtime.Goexit) is stopped there and logged at error level with its stack; the telegram is distributed as if f had returned.
 
 #### func (Server) Transmit
 

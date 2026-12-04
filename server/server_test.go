@@ -567,6 +567,7 @@ func TestQueueFull(t *testing.T) {
 	fakeknx.Expect[*knxnetip.TunnellingRequest](r.p, wait) // in flight, not acked
 	gw(2)                                                  // queued
 	gw(3)                                                  // dropped
+	m.waitDrop(t, "queue_full")
 	if n := m.get(func(m *metrics) int { return m.dropped["queue_full"] }); n != 1 {
 		t.Fatalf("queue_full %d", n)
 	}
