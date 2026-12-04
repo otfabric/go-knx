@@ -5,6 +5,69 @@ it computes the version, tags it and publishes this file's section of
 that version as the release notes. Add the section, headed exactly
 `## vX.Y.Z` and closed by a line `---`, before running it.
 
+## v0.17.1
+
+**Date:** 2026-12-04
+**Previous release:** v0.17.0
+
+## Summary
+
+A patch release for otfabric/engineering policy 1.8 (CONC-R02: bounded
+impact of application code). The `knx.Logger` and `knx.Metrics` are now
+contained on the server's goroutines: a logger that panics no longer ends
+the process, and a logger or metrics method that calls `runtime.Goexit`
+no longer ends the server's UDP read loop, accept loop or janitor. No API
+changes; no dependency changes; the policy pin stays at 1.7.
+
+Policy 1.8 findings ([gap assessment](https://github.com/otfabric/engineering/blob/main/audit/reviews/policy-1.8/go-knx.md)):
+KNX-3 (priority P0) is contained, not closed: the logger and the metrics
+still run synchronously on the goroutine that calls them, so one that
+blocks still holds it, the server's UDP read loop included, and a Goexit
+outside the server (client reader, tunnel, routing, discovery) still ends
+that goroutine. Still open: KNX-1, KNX-2, KNX-4, KNX-5, KNX-6.
+
+## Changes
+
+### Fixed
+
+- A `knx.Logger` method that panics, on any goroutine of the library, or
+  a panic in the formatting of a value it logs, is recovered and the entry
+  dropped; before, it ended the process. Every `WithLogger` (client,
+  server, tunnel, routing, discovery) wraps the logger it is given; a nil
+  or no-op logger is not wrapped.
+- A `knx.Logger` or `knx.Metrics` method that calls `runtime.Goexit` on
+  the server's UDP read loops, TCP accept loop, janitor, routing sender or
+  a connection's sender ends that goroutine only: the server starts it
+  again, logs the exit at error level (from a goroutine of its own, so
+  that a logger that ends its goroutine again cannot stop the restart)
+  and serves on; while it closes, it does not restart it. The TCP
+  connection limit is kept across a restart of the accept loop. On a TCP
+  connection's goroutine it ends that connection, as before, and its
+  session ends with an error that says so.
+
+### Tests
+
+- `server`: `TestLoggerFailsOnTheReadLoop` (a logger that panics or calls
+  `runtime.Goexit` on an undecodable datagram), `TestMetricsGoexitOnTheReadLoop`,
+  `TestLoggerFailsOnATCPConnection` (more connections than the TCP limit,
+  one after another), `TestLoggerGoexitOnTheJanitor` and
+  `TestCloseWhileAWorkerExits` (C10). At v0.17.0 a logger that panics
+  (read loop, TCP connection) ends the test process, and the Goexit tests
+  on the read loop and the janitor fail.
+- `internal/guard`: `TestLogger`.
+
+### Documentation
+
+- `knx.Logger`, `knx.Metrics`; OBSERVABILITY.md, LIMITATIONS.md,
+  TESTING.md.
+
+## Verification
+
+- `make check`.
+- gorelease against v0.17.0: no API changes; v0.17.1 is a valid version.
+
+---
+
 ## v0.17.0
 
 **Date:** 2026-11-29

@@ -37,7 +37,7 @@ func TestAcceptLoopPausesAfterErrors(t *testing.T) {
 		var calls []time.Duration
 		full := &net.OpError{Op: "accept", Net: "tcp4", Err: syscall.EMFILE}
 		s.wg.Add(1)
-		go s.acceptLoop(func() (*net.TCPConn, error) {
+		go s.runAcceptLoop(func() (*net.TCPConn, error) {
 			if len(calls) >= maxLoopCalls {
 				return nil, net.ErrClosed
 			}
@@ -76,7 +76,7 @@ func TestAcceptLoopEndsOnClosedListener(t *testing.T) {
 		}
 		start := time.Now()
 		s.wg.Add(1)
-		go s.acceptLoop(func() (*net.TCPConn, error) { return nil, net.ErrClosed })
+		go s.runAcceptLoop(func() (*net.TCPConn, error) { return nil, net.ErrClosed })
 		s.wg.Wait()
 		if d := time.Since(start); d != 0 {
 			t.Errorf("the loop ended after %v", d)
@@ -95,7 +95,7 @@ func TestReadLoopPausesAfterErrors(t *testing.T) {
 		// Four errors, a datagram (which does not decode and is dropped),
 		// then errors for ever: the datagram starts the pauses again.
 		s.wg.Add(1)
-		go s.readLoop(func(b []byte) (int, netip.AddrPort, error) {
+		go s.runReadLoop(func(b []byte) (int, netip.AddrPort, error) {
 			if len(calls) >= maxLoopCalls {
 				return 0, netip.AddrPort{}, net.ErrClosed
 			}
@@ -138,10 +138,22 @@ func TestReadLoopEndsOnClosedSocket(t *testing.T) {
 		}
 		start := time.Now()
 		s.wg.Add(1)
-		go s.readLoop(func([]byte) (int, netip.AddrPort, error) { return 0, netip.AddrPort{}, net.ErrClosed })
+		go s.runReadLoop(func([]byte) (int, netip.AddrPort, error) { return 0, netip.AddrPort{}, net.ErrClosed })
 		s.wg.Wait()
 		if d := time.Since(start); d != 0 {
 			t.Errorf("the loop ended after %v", d)
 		}
 	})
+}
+
+// runAcceptLoop runs acceptLoop as Start does, under worker, with a
+// semaphore of its own; the caller has counted it in s.wg.
+func (s *Server) runAcceptLoop(accept func() (*net.TCPConn, error)) {
+	s.worker("TCP accept loop", func() { s.acceptLoop(accept, make(chan struct{}, s.maxTCP())) })
+}
+
+// runReadLoop runs readLoop as Start does, under worker; the caller has
+// counted it in s.wg.
+func (s *Server) runReadLoop(read func([]byte) (int, netip.AddrPort, error)) {
+	s.worker("UDP read loop", func() { s.readLoop(read) })
 }

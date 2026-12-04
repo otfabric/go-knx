@@ -16,3 +16,6 @@ func (s *Server) SetFlowClock(now func() time.Time) {
 
 // BusyCount returns the busy counter of the routing flow control.
 func (s *Server) BusyCount() int { return s.flow.Counter() }
+
+// ClosingCh is closed when Close has begun to stop the workers.
+func (s *Server) ClosingCh() <-chan struct{} { return s.closing }

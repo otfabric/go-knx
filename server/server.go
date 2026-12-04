@@ -50,6 +50,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -347,7 +348,7 @@ func (s *Server) Start(ctx context.Context) error {
 	}
 	s.mu.Unlock()
 	s.o.logger.Infof("server: listening on %s (tcp %t, discovery %t, routing %t)", main.LocalAddr(), s.o.tcp, s.o.discovery, s.o.routing)
-	go s.readLoop(main.ReadFromUDPAddrPort)
+	go s.worker("UDP read loop", func() { s.readLoop(main.ReadFromUDPAddrPort) })
 	if rtimer != nil {
 		go func() {
 			defer s.wg.Done()
@@ -367,24 +368,24 @@ func (s *Server) Start(ctx context.Context) error {
 			close(s.rsynced)
 		}()
 	}
-	go s.janitor()
+	go s.worker("janitor", s.janitor)
 	if disc != nil {
-		go s.readLoop(disc.ReadFromUDPAddrPort)
+		go s.worker("discovery read loop", func() { s.readLoop(disc.ReadFromUDPAddrPort) })
 	}
 	if s.tcpLn != nil {
-		go s.acceptLoop(s.tcpLn.AcceptTCP)
+		accept, sem := s.tcpLn.AcceptTCP, make(chan struct{}, s.maxTCP())
+		go s.worker("TCP accept loop", func() { s.acceptLoop(accept, sem) })
 	}
 	if s.o.routing {
-		go s.routingSender()
+		go s.worker("routing sender", s.routingSender)
 	}
 	return nil
 }
 
 // routingSender sends the queued routing indications, paced by the flow
 // control: the minimum gap between indications and the pause and
-// reduced rate after a ROUTING_BUSY.
+// reduced rate after a ROUTING_BUSY. It runs under worker.
 func (s *Server) routingSender() {
-	defer s.wg.Done()
 	for {
 		select {
 		case b := <-s.routeQ:
@@ -584,12 +585,48 @@ func (s *Server) dataEndpoint(m *knxnetip.ConnectRequest, from netip.AddrPort) k
 	return s.endpoint(from)
 }
 
+// worker runs fn, a loop of the server's own, on the calling goroutine,
+// which the caller has counted in s.wg. The application code fn calls
+// directly, a knx.Logger or knx.Metrics method, may end the goroutine with
+// runtime.Goexit (a panic in it is recovered where it is called, and the
+// callbacks run through guard.Run are contained there). Then a new
+// goroutine runs fn again, unless the server is closing, and the count in
+// s.wg passes to it; the exit is logged from the new goroutine through
+// guard.Run, so that a logger that calls runtime.Goexit again cannot end
+// it. A panic of the library itself is not contained.
+func (s *Server) worker(name string, fn func()) {
+	returned := false
+	defer func() {
+		if returned {
+			s.wg.Done()
+			return
+		}
+		if p := recover(); p != nil {
+			s.wg.Done()
+			panic(p)
+		}
+		select {
+		case <-s.closing:
+			s.wg.Done()
+			return
+		default:
+		}
+		fail := &guard.Failure{Name: "knx.Logger or knx.Metrics on the server's " + name, Value: guard.ErrGoexit, Stack: debug.Stack()}
+		go func() {
+			// A logger that fails here has nowhere else to report to.
+			_ = guard.Run("knx.Logger", func() { guard.Report(s.o.logger, fail) })
+			s.worker(name, fn)
+		}()
+	}()
+	fn()
+	returned = true
+}
+
 // readLoop reads a socket with read until it is closed. After a read
 // error it reads on, but only after a pause that grows while errors
 // follow each other (internal/backoff), and it ends when the server
-// closes during a pause.
+// closes during a pause. It runs under worker.
 func (s *Server) readLoop(read func([]byte) (int, netip.AddrPort, error)) {
-	defer s.wg.Done()
 	buf := make([]byte, knxnetip.MaxFrameLen+1)
 	var retry backoff.Loop
 	for {
@@ -1024,7 +1061,7 @@ func (s *Server) onConnect(p peer, m *knxnetip.ConnectRequest) {
 			s.emit(s.connEvent(EventConnected, c))
 			s.o.logger.Infof("server: channel %d reconnected from %s: sequence counters reset", c.channel, ctrl)
 			s.wg.Add(1)
-			go c.sender()
+			go s.worker(fmt.Sprintf("sender of channel %d", c.channel), c.sender)
 			return
 		}
 	}
@@ -1137,7 +1174,7 @@ func (s *Server) onConnect(p peer, m *knxnetip.ConnectRequest) {
 	}
 	s.o.logger.Infof("server: channel %d (%s, %s) connected from %s as %s", ch, kind, transport, ctrl, addr)
 	s.wg.Add(1)
-	go c.sender()
+	go s.worker(fmt.Sprintf("sender of channel %d", ch), c.sender)
 }
 
 // newConn returns the state of a new connection, sequence counters at 0,
@@ -1197,9 +1234,8 @@ func (s *Server) disconnect(c *tconn, notify bool, reason Reason, cause error) b
 	return true
 }
 
-// janitor closes connections without heartbeat.
+// janitor closes connections without heartbeat. It runs under worker.
 func (s *Server) janitor() {
-	defer s.wg.Done()
 	tick := max(min(min(s.o.aliveTime, s.o.sessionTimeout, s.o.authTimeout)/10, time.Second),
 		// NewTicker panics on 0
 		time.Millisecond)

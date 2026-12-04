@@ -87,7 +87,7 @@ func TestAcceptAfterClose(t *testing.T) {
 	defer client.Close()
 	accepted := false
 	s.wg.Add(1)
-	go s.acceptLoop(func() (*net.TCPConn, error) {
+	go s.runAcceptLoop(func() (*net.TCPConn, error) {
 		if accepted {
 			return nil, net.ErrClosed
 		}

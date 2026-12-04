@@ -16,6 +16,7 @@
 | Benchmarks | `bench_test.go` files, server benchmarks | `make bench` |
 | Lifecycle contracts | `lifecycle_test.go` in tunnel, routing, client and server ([matrix](#lifecycle-contract-matrix)) | `make test` |
 | Allocation budgets | `knxnetip/budget_test.go`, `keyring/budget_test.go`, `server/alloc_internal_test.go` ([below](#allocation-budgets)) | `make test` |
+| The logger and metrics on the server's goroutines (policy 1.8, row C10) | `server/observers_test.go`: a `knx.Logger` that panics or calls `runtime.Goexit` on the UDP read loop, a `knx.Metrics` method that calls `runtime.Goexit` there, a logger that fails on each TCP connection (more than the TCP limit, one after another), a Goexit on the janitor, and `Close` while a worker exits; the server serves on in each and `Close` ends every goroutine; `internal/guard` `TestLogger` | `make test` |
 | Decision points and events of the server | `server/decision_test.go`: refusal of a connect and of each kind of telegram (a refuse-all sweep over group, property, descriptor, connection-oriented and broadcast telegrams), the decision's input, a decision that fails (error, panic, `runtime.Goexit`) or answers after `Close` or after its connection ended refuses, a blocking decision holds only its own connection, routing, the secure-session events, `CloseConnection`, a reconnection reported as a disconnect and a connect; callbacks that panic or end their goroutine (`internal/guard`, client `TestOnTelegramGoexit`, tunnel `TestStateHandlerFailures`) | `make test` |
 
 ## Coverage

@@ -149,10 +149,16 @@ have none:
   identifier. The server reports no stage after an answer was handed to
   the transport: not that it was written, nor that the peer received it.
 - **runtime.Goexit in a `knx.Metrics` method or a `knx.Logger`** ends the
-  goroutine of the library that called it, a read loop included: their
-  methods run on that goroutine, without the goroutine of their own that
-  the other callbacks get. A panic in a `knx.Metrics` method is recovered;
-  one in a `knx.Logger` is not.
+  goroutine of the library that called it: their methods run on that
+  goroutine, without the goroutine of their own that the other callbacks
+  get. The server replaces its workers when that happens (UDP read loops,
+  TCP accept loop, janitor, routing sender, per-connection senders), and a
+  TCP connection's goroutine ends only that connection; what the worker
+  was doing when it ended is lost. The client's reader, the tunnel's
+  goroutines, a routing link and discovery do not replace theirs. A panic
+  in either is recovered (for the logger, the entry is dropped).
+- **A `knx.Metrics` or `knx.Logger` method that blocks holds the goroutine
+  that calls it**, a server's single UDP read loop included.
 
 Decisions where public sources leave a choice (rounding ties, timer start,
 NAT endpoints) are listed under "Deviations and decisions" in

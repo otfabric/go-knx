@@ -197,7 +197,7 @@ func WithTTL(ttl int) Option {
 func WithLogger(l knx.Logger) Option {
 	return func(o *options) error {
 		if l != nil {
-			o.logger = l
+			o.logger = guard.Logger(l)
 		}
 		return nil
 	}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/otfabric/go-knx"
 	"github.com/otfabric/go-knx/datasecure"
+	"github.com/otfabric/go-knx/internal/guard"
 	"github.com/otfabric/go-knx/knxnetip"
 	"github.com/otfabric/go-knx/secure"
 )
@@ -394,7 +395,7 @@ func WithToolKey(k datasecure.Key) Option {
 func WithLogger(l knx.Logger) Option {
 	return func(o *options) error {
 		if l != nil {
-			o.logger = l
+			o.logger = guard.Logger(l)
 		}
 		return nil
 	}

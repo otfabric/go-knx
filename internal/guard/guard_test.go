@@ -163,3 +163,47 @@ func TestMetrics(t *testing.T) {
 	// A nil logger: the panic is still recovered.
 	Metrics(panicky{}, nil).OnDropped(nil, "x")
 }
+
+// panickyLogger panics in every method.
+type panickyLogger struct{ calls *int }
+
+func (l panickyLogger) Debugf(string, ...any) { *l.calls++; panic("Debugf") }
+func (l panickyLogger) Infof(string, ...any)  { *l.calls++; panic("Infof") }
+func (l panickyLogger) Warnf(string, ...any)  { *l.calls++; panic("Warnf") }
+func (l panickyLogger) Errorf(string, ...any) { *l.calls++; panic("Errorf") }
+
+// badValue panics when it is formatted outside fmt's own recovery.
+type badValue struct{}
+
+func (badValue) String() string { panic("String") }
+
+// TestLogger: every method of a guarded Logger recovers its panic and
+// drops the entry, a panic in the formatting of a logged value included;
+// a no-op logger is not wrapped, nil becomes one, and a guarded logger is
+// not wrapped again.
+func TestLogger(t *testing.T) {
+	calls := 0
+	l := Logger(panickyLogger{&calls})
+	if Logger(l) != l {
+		t.Error("a guarded Logger is wrapped again")
+	}
+	l.Debugf("x")
+	l.Infof("x")
+	l.Warnf("x")
+	l.Errorf("x")
+	if calls != 4 {
+		t.Fatalf("%d calls, want 4", calls)
+	}
+	// A logger that formats with a function that does not recover.
+	Logger(formatting{}).Debugf("%s", badValue{})
+	if Logger(nil) != knx.NopLogger() || Logger(knx.NopLogger()) != knx.NopLogger() {
+		t.Error("a no-op logger is wrapped")
+	}
+	// Report through a guarded logger that panics returns.
+	Report(l, &Failure{Name: "x", Value: "y"})
+}
+
+// formatting formats its arguments with String, which fmt would recover.
+type formatting struct{ knx.Logger }
+
+func (formatting) Debugf(_ string, a ...any) { _ = a[0].(fmt.Stringer).String() }

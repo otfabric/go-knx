@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-knx/internal/backoff"
+	"github.com/otfabric/go-knx/internal/guard"
 	"github.com/otfabric/go-knx/knxnetip"
 )
 
@@ -110,10 +111,9 @@ func (t *tcpConn) endCause(err error) error {
 // the oldest one that has not authenticated. After an accept error it
 // accepts on, but only after a pause that grows while errors follow each
 // other (internal/backoff), and it ends when the server closes during a
-// pause.
-func (s *Server) acceptLoop(accept func() (*net.TCPConn, error)) {
-	defer s.wg.Done()
-	sem := make(chan struct{}, s.maxTCP())
+// pause. sem holds a unit per connection; it outlives the loop, which runs
+// under worker.
+func (s *Server) acceptLoop(accept func() (*net.TCPConn, error), sem chan struct{}) {
 	var retry backoff.Loop
 	for {
 		c, err := accept()
@@ -201,6 +201,11 @@ func (s *Server) serveTCP(t *tcpConn) {
 	defer s.wg.Done()
 	var end error // what ended the reading
 	defer func() {
+		if end == nil {
+			// A knx.Logger or knx.Metrics method called runtime.Goexit:
+			// only this connection ends.
+			end = guard.ErrGoexit
+		}
 		t.release()
 		t.close()
 		s.mu.Lock()

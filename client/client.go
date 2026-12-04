@@ -149,7 +149,7 @@ func WithPriority(p knx.Priority) Option { return func(c *Client) { c.prio = p }
 func WithLogger(l knx.Logger) Option {
 	return func(c *Client) {
 		if l != nil {
-			c.logger = l
+			c.logger = guard.Logger(l)
 		}
 	}
 }

@@ -325,9 +325,9 @@ func (c *tconn) feature(set bool, f knxnetip.FeatureID, v []byte) ([]byte, uint8
 }
 
 // sender sends the queued frames, one at a time. Over UDP each waits for
-// its ACK and is repeated once; a second failure ends the connection.
+// its ACK and is repeated once; a second failure ends the connection. It
+// runs under Server.worker.
 func (c *tconn) sender() {
-	defer c.s.wg.Done()
 	for {
 		var o out
 		select {

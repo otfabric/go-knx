@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-knx"
+	"github.com/otfabric/go-knx/internal/guard"
 	"github.com/otfabric/go-knx/internal/mcast"
 	"github.com/otfabric/go-knx/internal/udp"
 	"github.com/otfabric/go-knx/knxnetip"
@@ -138,7 +139,7 @@ func WithMaxResults(n int) Option {
 func WithLogger(l knx.Logger) Option {
 	return func(o *options) error {
 		if l != nil {
-			o.logger = l
+			o.logger = guard.Logger(l)
 		}
 		return nil
 	}

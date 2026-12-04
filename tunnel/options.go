@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-knx"
+	"github.com/otfabric/go-knx/internal/guard"
 	"github.com/otfabric/go-knx/knxnetip"
 	"github.com/otfabric/go-knx/secure"
 )
@@ -106,7 +107,7 @@ func WithLogger(l knx.Logger) Option {
 		if l == nil {
 			l = knx.NopLogger()
 		}
-		o.logger = l
+		o.logger = guard.Logger(l)
 		return nil
 	}
 }

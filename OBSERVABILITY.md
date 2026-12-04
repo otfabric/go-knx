@@ -33,9 +33,14 @@ the server goes on as if it had returned, and a decision that did not
 return normally refuses. The methods of `knx.Metrics` run on the
 library's goroutine itself: a panic in one is recovered and logged as
 `knx.Metrics.<method> did not return normally: <value>`, and the library
-goes on; `runtime.Goexit` in one ends that goroutine
-([LIMITATIONS.md](LIMITATIONS.md#decision-points)). `knx.Logger` is called
-as it is.
+goes on. `knx.Logger` runs there too: a panic in one of its methods, or
+in the formatting of a value it logs, is recovered and the entry dropped,
+without a log line, since the logger that failed is the one it would go
+to. `runtime.Goexit` in a `knx.Metrics` or `knx.Logger` method ends that
+goroutine: the server replaces its UDP read loops, TCP accept loop,
+janitor, routing sender and per-connection senders, logging the exit, and
+a TCP connection's goroutine ends only that connection
+([LIMITATIONS.md](LIMITATIONS.md#decision-points)).
 
 ## Metrics
 

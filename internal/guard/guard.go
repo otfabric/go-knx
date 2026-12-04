@@ -10,13 +10,15 @@
 // on as if the call had returned.
 //
 // Metrics wraps a knx.Metrics so that a panic in one of its methods is
-// recovered and logged in the same way.
+// recovered and logged in the same way; Logger wraps a knx.Logger so that a
+// panic in one of its methods drops the entry.
 package guard
 
 import (
 	"errors"
 	"fmt"
 	"net"
+	"reflect"
 	"runtime/debug"
 
 	"github.com/otfabric/go-knx"
@@ -152,4 +154,53 @@ func (s safeMetrics) OnRetransmit(remote net.Addr, channel uint8) {
 func (s safeMetrics) OnDropped(remote net.Addr, reason string) {
 	defer s.recovered("OnDropped")
 	s.m.OnDropped(remote, reason)
+}
+
+// Logger returns l with every method guarded: a panic in it, or in the
+// formatting of a value it logs (the Error or String method of an
+// application's value), is recovered and the entry is dropped, and the
+// library goes on as if the method had returned. Nothing is logged about
+// it: the logger that failed is the one it would go to. The methods still
+// run on the goroutine of the library that calls them: a method that calls
+// runtime.Goexit ends that goroutine, which the library's workers contain
+// themselves. A nil l is knx.NopLogger(); a no-op logger is returned as it
+// is.
+func Logger(l knx.Logger) knx.Logger {
+	switch l.(type) {
+	case nil:
+		return knx.NopLogger()
+	case safeLogger:
+		return l
+	}
+	if reflect.TypeOf(l) == nopLoggerType {
+		return l
+	}
+	return safeLogger{l: l}
+}
+
+var nopLoggerType = reflect.TypeOf(knx.NopLogger())
+
+type safeLogger struct{ l knx.Logger }
+
+// dropped recovers a panic of the logger; every method defers it.
+func dropped() { _ = recover() }
+
+func (s safeLogger) Debugf(f string, a ...any) {
+	defer dropped()
+	s.l.Debugf(f, a...)
+}
+
+func (s safeLogger) Infof(f string, a ...any) {
+	defer dropped()
+	s.l.Infof(f, a...)
+}
+
+func (s safeLogger) Warnf(f string, a ...any) {
+	defer dropped()
+	s.l.Warnf(f, a...)
+}
+
+func (s safeLogger) Errorf(f string, a ...any) {
+	defer dropped()
+	s.l.Errorf(f, a...)
 }
