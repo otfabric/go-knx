@@ -149,6 +149,13 @@ type Server struct {
 	cancel context.CancelFunc
 	lastID uint64 // the last connection identifier given; s.mu
 	mon    bool   // metrics are configured: build the per-frame arguments
+
+	// deciding counts the CONNECT_REQUESTs over UDP whose ConnectAuthorizer
+	// has not returned; s.mu. At maxConnectDecisions the next is refused.
+	deciding int
+	// decisionTimeout is the deadline of a connect decision
+	// (connectDecisionTimeout when the server was made).
+	decisionTimeout time.Duration
 }
 
 // New returns a server; [Server.Start] or [Server.Serve] opens its
@@ -184,6 +191,7 @@ func New(opts ...Option) (*Server, error) {
 	s := &Server{o: o, usessions: map[uint16]*udpSession{}, conns: map[uint8]*tconn{}, tcpConns: map[*tcpConn]struct{}{}, taps: map[int]func(Telegram){}, closing: make(chan struct{}), rsynced: make(chan struct{}), startTime: time.Now(),
 		mon: !guard.IsNop(o.metrics)}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
+	s.decisionTimeout = connectDecisionTimeout
 	if o.routing {
 		s.flow = flowctl.New(o.routingRate)
 		s.flow.SetMaxPause(o.routingMaxPause)
@@ -954,20 +962,39 @@ func (s *Server) conn(ch uint8) *tconn {
 // maxDevMgmt bounds the device management connections.
 const maxDevMgmt = 4
 
-func (s *Server) onConnect(p peer, m *knxnetip.ConnectRequest) {
-	from := p.addr
-	ctrl := reply(m.Control, from)
+// maxConnectDecisions bounds the CONNECT_REQUESTs over UDP whose
+// ConnectAuthorizer runs at the same time.
+const maxConnectDecisions = 8
+
+// connectDecisionTimeout is the deadline of a ConnectAuthorizer:
+// CONNECT_REQUEST_TIMEOUT, after which the client no longer waits for the
+// CONNECT_RESPONSE. A variable for the tests.
+var connectDecisionTimeout = 10 * time.Second
+
+// errConnectDecisionsBusy refuses a CONNECT_REQUEST over UDP while
+// maxConnectDecisions others are decided.
+var errConnectDecisionsBusy = fmt.Errorf("server: %d connect decisions in progress", maxConnectDecisions)
+
+// connectRefusal returns the event of a refused CONNECT_REQUEST from p and
+// a function that answers with a status and reports it.
+func (s *Server) connectRefusal(p peer, m *knxnetip.ConnectRequest) (*Event, func(knxnetip.Status)) {
 	user, authed := p.secured()
-	ev := Event{Kind: EventConnectRefused, Session: p.session(), Remote: from, TCP: p.tcp != nil, Secure: authed, User: user}
-	refuse := func(st knxnetip.Status) {
+	ev := &Event{Kind: EventConnectRefused, Session: p.session(), Remote: p.addr, TCP: p.tcp != nil, Secure: authed, User: user}
+	return ev, func(st knxnetip.Status) {
 		s.reply(p, m.Control, &knxnetip.ConnectResponse{Status: st})
 		ev.Status = st
-		s.emit(ev)
+		s.emit(*ev)
 	}
+}
+
+func (s *Server) onConnect(p peer, m *knxnetip.ConnectRequest) {
+	from := p.addr
+	user, authed := p.secured()
+	ev, refuse := s.connectRefusal(p, m)
 	// UDP HPAIs over UDP, TCP HPAIs over TCP.
 	want := knxnetip.IPv4UDP
 	if p.tcp != nil {
-		want, ctrl = knxnetip.IPv4TCP, p.addr
+		want = knxnetip.IPv4TCP
 	}
 	if m.Control.Protocol != want || m.Data.Protocol != want {
 		refuse(knxnetip.StatusHostProtocolType)
@@ -1003,11 +1030,56 @@ func (s *Server) onConnect(p peer, m *knxnetip.ConnectRequest) {
 	if m.CRI.HasAddress {
 		req.Address = m.CRI.Address
 	}
+	if s.o.connectAuth == nil || p.tcp != nil {
+		// No decision, or one on the TCP connection's own goroutine.
+		s.decideConnect(p, m, req)
+		return
+	}
+	// Over UDP the decision runs on a goroutine of its own, so that the
+	// read loop goes on serving every other client meanwhile; at most
+	// maxConnectDecisions at a time.
+	s.mu.Lock()
+	busy := s.deciding >= maxConnectDecisions
+	if !busy {
+		s.deciding++
+		s.wg.Add(1)
+	}
+	s.mu.Unlock()
+	if busy {
+		ev.Err = errConnectDecisionsBusy
+		s.o.logger.Debugf("server: connect from %s refused: %v", from, ev.Err)
+		refuse(knxnetip.StatusNoMoreConnections)
+		return
+	}
+	go func() {
+		defer s.wg.Done()
+		defer func() {
+			s.mu.Lock()
+			s.deciding--
+			s.mu.Unlock()
+		}()
+		s.decideConnect(p, m, req)
+	}()
+}
+
+// decideConnect asks the ConnectAuthorizer about the CONNECT_REQUEST m of
+// p, whose server checks passed, and opens the connection it allows.
+func (s *Server) decideConnect(p peer, m *knxnetip.ConnectRequest, req ConnectRequest) {
+	from := p.addr
+	ctrl := reply(m.Control, from)
+	if p.tcp != nil {
+		ctrl = p.addr
+	}
+	user, authed := req.User, req.Secure
+	kind := req.Kind
+	ev, refuse := s.connectRefusal(p, m)
+	ev.ConnectionKind = kind
 	if err := s.authorizeConnect(p, req); err != nil {
 		ev.Err = err
-		if errors.Is(err, ErrDecisionEnded) {
-			// The server or the client's transport is gone: no answer.
-			s.emit(ev)
+		if errors.Is(err, ErrDecisionEnded) || errors.Is(err, errConnectDecisionLate) {
+			// The server or the client's transport is gone, or the client
+			// no longer waits: no answer.
+			s.emit(*ev)
 			return
 		}
 		s.o.logger.Debugf("server: connect from %s refused: %v", from, err)
@@ -1036,7 +1108,7 @@ func (s *Server) onConnect(p peer, m *knxnetip.ConnectRequest) {
 		s.mu.Unlock()
 		if s.o.connectAuth != nil {
 			ev.Err = ErrDecisionEnded
-			s.emit(ev)
+			s.emit(*ev)
 		}
 		return
 	}

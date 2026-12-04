@@ -281,16 +281,22 @@ type Event struct {
 // session of the request ended (ErrDecisionEnded). Each refusal is an
 // EventConnectRefused.
 //
-// It runs on the goroutine that read the request, with no lock held:
-// over UDP the server's one read loop, which every UDP client, search
-// and description request waits for meanwhile; over TCP the connection's
-// own. ctx is cancelled when the server closes and, over TCP, when the
-// TCP connection closes; it has no deadline. While it runs, the request
-// holds nothing of the server but, over TCP, its TCP slot. What it allows
-// is the connection, for its life: the server does not ask again. The
-// grant ends with the connection (EventDisconnected); CloseConnection
-// ends it. A decision that calls Close refuses: Close waits for it
-// (call Close from another goroutine).
+// It runs with no lock held: over UDP on a goroutine of its own, so that
+// the read loop goes on serving the other clients, at most 8 at a time
+// (a CONNECT_REQUEST over UDP that comes while 8 are decided is refused
+// with E_NO_MORE_CONNECTIONS without asking); over TCP on the
+// connection's own goroutine. ctx is cancelled when the server closes
+// and, over TCP, when the TCP connection closes; its deadline is
+// CONNECT_REQUEST_TIMEOUT (10 s) after it is called, when the client no
+// longer waits for the answer. A decision that returns after its
+// deadline refuses, whatever it decided, without an answer (an
+// EventConnectRefused whose Err wraps context.DeadlineExceeded). While it
+// runs, the request holds nothing of the server but its place among the
+// 8 (over UDP) or its TCP slot. What it allows is the connection, for its
+// life: the server does not ask again. The grant ends with the
+// connection (EventDisconnected); CloseConnection ends it. Close waits
+// for the decisions that run: a decision that calls Close refuses, and
+// Close waits for it (call Close from another goroutine).
 func WithConnectAuthorizer(a ConnectAuthorizer) Option {
 	return func(o *options) error { o.connectAuth = a; return nil }
 }
@@ -329,9 +335,10 @@ func WithTelegramAuthorizer(a TelegramAuthorizer) Option {
 // secure sessions, sessions and TCP connections refused at a limit, and
 // the decisions of the decision points. f is called synchronously on the
 // goroutine that established the fact, with no lock held, in the order of
-// the facts of that goroutine: the read loop (UDP), a TCP connection's
-// goroutine, the janitor (timeouts), a connection's sender, or the caller
-// of Close and CloseConnection. f must return at once: what that
+// the facts of that goroutine: the read loop (UDP), the goroutine of a
+// connect decision over UDP, a TCP connection's goroutine, the janitor
+// (timeouts), a connection's sender, or the caller of Close and
+// CloseConnection. f must return at once: what that
 // goroutine serves waits for it, and over UDP that is every UDP client.
 // An application that forwards events elsewhere owns the queue and its
 // bound. f gets a copy: what it changes changes nothing. An f that does
@@ -370,20 +377,32 @@ func connectStatus(err error) knxnetip.Status {
 	return knxnetip.StatusAuthorisationError
 }
 
+// errConnectDecisionLate is the refusal of a connect decision that
+// returned after its deadline: the client no longer waits for the answer.
+var errConnectDecisionLate = fmt.Errorf("server: the connect decision returned after CONNECT_REQUEST_TIMEOUT: %w", context.DeadlineExceeded)
+
 // authorizeConnect asks the ConnectAuthorizer, if any; nil allows. A
-// decision that allows after the TCP connection of p ended refuses with
-// ErrDecisionEnded; onConnect checks for the server's close and the end
-// of a secure session over UDP under s.mu, where it adds the connection.
+// decision that returns after its deadline refuses with
+// errConnectDecisionLate, whatever it decided; one that allows after the
+// TCP connection of p ended refuses with ErrDecisionEnded; decideConnect
+// checks for the server's close and the end of a secure session over UDP
+// under s.mu, where it adds the connection.
 func (s *Server) authorizeConnect(p peer, req ConnectRequest) error {
 	a := s.o.connectAuth
 	if a == nil {
 		return nil
 	}
-	ctx := s.ctx
+	parent := s.ctx
 	if p.tcp != nil {
-		ctx = p.tcp.ctx
+		parent = p.tcp.ctx
 	}
-	if err := s.decide("server.ConnectAuthorizer", func() error { return a(ctx, req) }); err != nil {
+	ctx, cancel := context.WithTimeout(parent, s.decisionTimeout)
+	defer cancel()
+	err := s.decide("server.ConnectAuthorizer", func() error { return a(ctx, req) })
+	if parent.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return errConnectDecisionLate
+	}
+	if err != nil {
 		return err
 	}
 	if p.tcp != nil && p.tcp.ctx.Err() != nil {

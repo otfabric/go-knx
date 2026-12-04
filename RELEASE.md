@@ -16,15 +16,20 @@ A patch release for otfabric/engineering policy 1.8 (CONC-R02: bounded
 impact of application code). The `knx.Logger` and `knx.Metrics` are now
 contained on the server's goroutines: a logger that panics no longer ends
 the process, and a logger or metrics method that calls `runtime.Goexit`
-no longer ends the server's UDP read loop, accept loop or janitor. No API
-changes; no dependency changes; the policy pin stays at 1.7.
+no longer ends the server's UDP read loop, accept loop or janitor. The
+connect decision is bounded in time and counted. No API changes; no
+dependency changes; the policy pin stays at 1.7.
 
 Policy 1.8 findings ([gap assessment](https://github.com/otfabric/engineering/blob/main/audit/reviews/policy-1.8/go-knx.md)):
-KNX-3 (priority P0) is contained, not closed: the logger and the metrics
-still run synchronously on the goroutine that calls them, so one that
-blocks still holds it, the server's UDP read loop included, and a Goexit
-outside the server (client reader, tunnel, routing, discovery) still ends
-that goroutine. Still open: KNX-1, KNX-2, KNX-4, KNX-5, KNX-6.
+
+- **Mitigated:** KNX-1, in part: the connect decision is bounded in time
+  and counted.
+- **Contained, not closed:** KNX-3 (priority P0): the logger and the
+  metrics still run synchronously on the goroutine that calls them, so one
+  that blocks still holds it, the server's UDP read loop included, and a
+  Goexit outside the server (client reader, tunnel, routing, discovery)
+  still ends that goroutine.
+- **Open:** KNX-2, KNX-4, KNX-5, KNX-6.
 
 ## Changes
 
@@ -44,9 +49,18 @@ that goroutine. Still open: KNX-1, KNX-2, KNX-4, KNX-5, KNX-6.
   connection limit is kept across a restart of the accept loop. On a TCP
   connection's goroutine it ends that connection, as before, and its
   session ends with an error that says so.
+- Over UDP the `ConnectAuthorizer` runs on a goroutine of its own, at
+  most 8 at a time; a further CONNECT_REQUEST over UDP is refused with
+  E_NO_MORE_CONNECTIONS (an `EventConnectRefused`). Its context ends
+  CONNECT_REQUEST_TIMEOUT (10 s) after it is called, over UDP and TCP; a
+  decision that returns later is refused without an answer (`Event.Err`
+  wraps `context.DeadlineExceeded`). See SECURITY.md (decision points).
 
 ### Tests
 
+- `server`: `TestConnectDecisionKeepsTunnelsServed` (C1),
+  `TestConnectDecisionBudget` (C5) and `TestConnectDecisionDeadline` (C7,
+  over UDP and TCP).
 - `server`: `TestLoggerFailsOnTheReadLoop` (a logger that panics or calls
   `runtime.Goexit` on an undecodable datagram), `TestMetricsGoexitOnTheReadLoop`,
   `TestLoggerFailsOnATCPConnection` (more connections than the TCP limit,
@@ -61,8 +75,9 @@ that goroutine. Still open: KNX-1, KNX-2, KNX-4, KNX-5, KNX-6.
 
 ### Documentation
 
-- `knx.Logger`, `knx.Metrics`; OBSERVABILITY.md, LIMITATIONS.md,
-  TESTING.md.
+- `knx.Logger`, `knx.Metrics`, `server.WithConnectAuthorizer`,
+  `server.WithEvents`; SECURITY.md (decision points), API.md,
+  OBSERVABILITY.md, ARCHITECTURE.md, LIMITATIONS.md, TESTING.md.
 
 ## Verification
 

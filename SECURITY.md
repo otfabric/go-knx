@@ -147,25 +147,32 @@ what those allow. Neither replaces `WithSecure` or `WithToolKey`.
 
 ### `server.WithConnectAuthorizer`
 
-- **Where it runs.** On the goroutine that read the request, with no
-  lock held: over UDP the server's one read loop, which every UDP client,
-  search, description and routing indication waits for meanwhile; over
-  TCP the connection's own goroutine.
-- **What it holds.** The request holds nothing of the server but, over
-  TCP, its TCP slot (tunnelling addresses + 4). No channel or address is
-  taken before the decision. The client waits for its CONNECT_RESPONSE.
-- **Its context.** No deadline. Cancelled when the server closes and,
-  over TCP, when the server closes the TCP connection (Close, or a newer
-  connection replaces it on a secure server). A client that goes away
-  does not cancel it.
-- **What ends a pending decision.** The server's Close, the end of the
-  TCP connection, and the end of the secure session over UDP the request
-  came in. A decision that allows after one of them has refused
-  (`server.ErrDecisionEnded`), and no answer is sent. One that returns an
-  error, panics or calls `runtime.Goexit` refuses
-  (`server.ErrDecisionFailed` for the last two). A decision that blocks
-  grants nothing and holds what is listed above until it returns or the
-  server closes: the server cannot end the callback.
+- **Where it runs.** With no lock held. Over UDP on a goroutine of its
+  own: the read loop goes on serving every other client, search,
+  description and routing indication meanwhile. At most 8 decisions over
+  UDP run at a time; a CONNECT_REQUEST over UDP that comes while 8 are
+  decided is refused with E_NO_MORE_CONNECTIONS without asking (an
+  `EventConnectRefused`). Over TCP on the connection's own goroutine.
+- **What it holds.** The request holds nothing of the server but its
+  place among the 8 (over UDP) or, over TCP, its TCP slot (tunnelling
+  addresses + 4). No channel or address is taken before the decision.
+  The client waits for its CONNECT_RESPONSE.
+- **Its context.** Its deadline is CONNECT_REQUEST_TIMEOUT (10 s) after
+  the decision is called, when the client no longer waits for the
+  answer. Cancelled when the server closes and, over TCP, when the
+  server closes the TCP connection (Close, or a newer connection
+  replaces it on a secure server). A client that goes away does not
+  cancel it.
+- **What ends a pending decision.** Its deadline, the server's Close, the
+  end of the TCP connection, and the end of the secure session over UDP
+  the request came in. A decision that returns after its deadline
+  refuses, whatever it decided (`Event.Err` wraps
+  `context.DeadlineExceeded`); one that allows after one of the others
+  has refused (`server.ErrDecisionEnded`); in both no answer is sent, and
+  no connection opens. One that returns an error, panics or calls
+  `runtime.Goexit` refuses (`server.ErrDecisionFailed` for the last two).
+  A decision that blocks grants nothing and holds what is listed above
+  until it returns: the server cannot end the callback.
 - **Its input.** `server.ConnectRequest`, a description: the kind of
   connection, the remote address (a network address, not authenticated;
   a UDP source can be forged), TCP or UDP, and for a secure session its
@@ -180,9 +187,8 @@ what those allow. Neither replaces `WithSecure` or `WithToolKey`.
   `server.Server.CloseConnection(id)` ends it from the application. A
   device management connection, once granted, reads every property and
   writes the friendly name without a further decision.
-- **Close from the decision.** Close waits for the read loop, which
-  waits for the decision: call it from another goroutine. The request
-  is then refused.
+- **Close from the decision.** Close waits for the decisions that run:
+  call it from another goroutine. The request is then refused.
 
 ### `server.WithTelegramAuthorizer`
 

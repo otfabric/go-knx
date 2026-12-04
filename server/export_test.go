@@ -19,3 +19,15 @@ func (s *Server) BusyCount() int { return s.flow.Counter() }
 
 // ClosingCh is closed when Close has begun to stop the workers.
 func (s *Server) ClosingCh() <-chan struct{} { return s.closing }
+
+// SetConnectDecisionTimeout sets the deadline of the connect decisions of
+// the servers made after it, until the test ends.
+func SetConnectDecisionTimeout(t interface{ Cleanup(func()) }, d time.Duration) {
+	old := connectDecisionTimeout
+	connectDecisionTimeout = d
+	t.Cleanup(func() { connectDecisionTimeout = old })
+}
+
+// MaxConnectDecisions is the number of connect decisions over UDP that run
+// at the same time.
+const MaxConnectDecisions = maxConnectDecisions

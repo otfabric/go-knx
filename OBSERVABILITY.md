@@ -82,8 +82,8 @@ schema or exporter.
   user the client claimed.
 - **Delivery.** Synchronous, on the goroutine that established the fact,
   with no lock held and in that goroutine's order: the read loop for UDP
-  (every UDP client waits for the hook meanwhile), a TCP connection's
-  goroutine, the janitor for timeouts, a connection's sender for missing
+  (every UDP client waits for the hook meanwhile), the goroutine of a
+  connect decision over UDP, a TCP connection's goroutine, the janitor for timeouts, a connection's sender for missing
   acknowledgements, the caller of `Close` and `CloseConnection`. The hook
   must return at once. The library owns no queue: an application that
   forwards events elsewhere owns the queue, its bound and its drop count.

@@ -110,13 +110,17 @@ logged at error level with its stack; the goroutine goes on, and a
 decision that did not return normally refuses. `knx.Metrics` methods run
 on the library's goroutine, with their panics recovered.
 
-The server asks its decision points on the goroutine that read the frame:
-`WithConnectAuthorizer` after its own checks of a CONNECT_REQUEST and
-before it takes a channel, `WithTelegramAuthorizer` after the sequence and
-source checks of a telegram and before `distribute`. Their context is the
-server's (cancelled by `Close`) or, for a telegram, the connection's
-(cancelled when it ends); after a decision allows, the server checks both
-again and refuses when either has ended. Every connection has an
+The server asks `WithConnectAuthorizer` after its own checks of a
+CONNECT_REQUEST and before it takes a channel: over UDP on a goroutine of
+its own, counted under `s.mu` (at most `maxConnectDecisions`, the next
+refused at once) and joined by `Close`, which then completes the request;
+over TCP on the connection's goroutine. Its context has the deadline
+CONNECT_REQUEST_TIMEOUT, past which its answer is discarded.
+`WithTelegramAuthorizer` runs on the goroutine that read the frame, after
+the sequence and source checks of a telegram and before `distribute`.
+Their context is the server's (cancelled by `Close`) or, for a telegram,
+the connection's (cancelled when it ends); after a decision allows, the
+server checks both again and refuses when either has ended. Every connection has an
 identifier that is never reused (`Connection.ID`, `Event.Conn`), and
 `WithEvents` reports its facts keyed by it. Every consumer gets its own copy of a telegram: each
 subscription, callback and read of a client a copy of the frame and the
