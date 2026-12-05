@@ -362,9 +362,8 @@ func TestFeatureRequestAcknowledged(t *testing.T) {
 		if r.err != nil || !bytes.Equal(r.value, []byte{0x11, 0xC8}) {
 			t.Fatalf("FeatureGet = % X, %v", r.value, r.err)
 		}
-		if n := f.m.get(func(m *metrics) int { return m.retransmits }); n != 1 {
-			t.Errorf("%d repetitions counted, want 1", n)
-		}
+		// The metrics are called on the reporter, apart from the results: wait.
+		eventually(t, "one repetition counted", func() bool { return f.m.get(func(m *metrics) int { return m.retransmits }) == 1 })
 		// The following request carries the next sequence number.
 		res := f.send(groupWrite(1))
 		req := f.expectRequest()
@@ -727,9 +726,8 @@ func TestAckOfEarlierConnection(t *testing.T) {
 	if err := result(t, res); err != nil {
 		t.Fatal(err)
 	}
-	if n := f.m.get(func(m *metrics) int { return m.retransmits }); n != 1 {
-		t.Errorf("%d repetitions, want 1", n)
-	}
+	// The metrics are called on the reporter, apart from the results: wait.
+	eventually(t, "one repetition", func() bool { return f.m.get(func(m *metrics) int { return m.retransmits }) == 1 })
 }
 
 // L8: a request whose caller left before its acknowledgement belongs to

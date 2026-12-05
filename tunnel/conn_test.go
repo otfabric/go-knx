@@ -290,9 +290,10 @@ func TestDial(t *testing.T) {
 			t.Fatalf("states %v, want %v", states, want)
 		}
 	}
-	if f.m.get(func(m *metrics) int { return m.connects }) != 1 || f.m.get(func(m *metrics) int { return len(m.disconnects) }) != 1 {
-		t.Fatalf("metrics %+v", f.m)
-	}
+	// The metrics are called on the reporter, apart from the results: wait.
+	eventually(t, "OnConnect 1 and OnDisconnect 1", func() bool {
+		return f.m.get(func(m *metrics) int { return m.connects }) == 1 && f.m.get(func(m *metrics) int { return len(m.disconnects) }) == 1
+	})
 }
 
 func TestCloseSendsDisconnect(t *testing.T) {
@@ -575,9 +576,8 @@ func TestSendRetransmit(t *testing.T) {
 	if err := result(t, res); err != nil {
 		t.Fatal(err)
 	}
-	if n := f.m.get(func(m *metrics) int { return m.retransmits }); n != 1 {
-		t.Fatalf("retransmits %d", n)
-	}
+	// The metrics are called on the reporter, apart from the results: wait.
+	eventually(t, "one retransmission", func() bool { return f.m.get(func(m *metrics) int { return m.retransmits }) == 1 })
 	if f.c.State() != knx.StateConnected {
 		t.Fatalf("state %s", f.c.State())
 	}
@@ -606,9 +606,8 @@ func TestSendNoAckLosesConnection(t *testing.T) {
 	if err := f.c.Send(ctx(t), groupWrite(2)); !errors.Is(err, knx.ErrClosed) {
 		t.Fatalf("Send after loss: %v", err)
 	}
-	if n := f.m.get(func(m *metrics) int { return len(m.disconnects) }); n != 1 {
-		t.Fatalf("disconnect metrics %d", n)
-	}
+	// The metrics are called on the reporter, apart from the results: wait.
+	eventually(t, "OnDisconnect", func() bool { return f.m.get(func(m *metrics) int { return len(m.disconnects) }) == 1 })
 }
 
 func TestSendAckError(t *testing.T) {
