@@ -99,7 +99,7 @@ func TestCloseAbandonsStateHandler(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("Close did not return while the state handler blocks")
 	}
-	if n := f.c.Stats().Abandoned; n != 1 {
+	if n := settled(func() int { return f.c.Stats().Abandoned }); n != 1 {
 		t.Errorf("Stats().Abandoned = %d, want 1", n)
 	}
 }
@@ -180,7 +180,7 @@ func TestCloseAbandonsLogger(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("Close did not return while the logger blocks")
 	}
-	if n := f.c.Stats().Abandoned; n != 1 {
+	if n := settled(func() int { return f.c.Stats().Abandoned }); n != 1 {
 		t.Errorf("Stats().Abandoned = %d, want 1", n)
 	}
 }
@@ -234,4 +234,19 @@ func TestReportsDroppedForServer(t *testing.T) {
 	if len(m.at) != 1 || m.at[0].String() != want.String() {
 		t.Fatalf("OnDropped reports for %v, want [%v]", m.at, want)
 	}
+}
+
+// settled returns abandoned() once it is 1, or its last value after a
+// while. Stats().Abandoned counts the abandoned calls that have not
+// returned yet. Right after a Close that waited its whole second, the
+// reporter may still be in a call that Close abandoned as well, counted
+// until it returns; the call the test blocks stays abandoned.
+func settled(abandoned func() int) int {
+	deadline := time.Now().Add(2 * time.Second)
+	n := abandoned()
+	for n != 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+		n = abandoned()
+	}
+	return n
 }

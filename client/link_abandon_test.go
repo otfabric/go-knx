@@ -60,7 +60,7 @@ func closeAbandons(t *testing.T, c *client.Client, l *stuckLink) {
 	if _, open := <-sub.C(); open {
 		t.Error("a subscription is open after Close")
 	}
-	if n := c.Stats().Abandoned; n != 1 {
+	if n := settled(func() int { return c.Stats().Abandoned }); n != 1 {
 		t.Errorf("Stats().Abandoned = %d, want 1", n)
 	}
 	close(l.release)

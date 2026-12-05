@@ -181,7 +181,7 @@ func TestCloseAbandonsConnectAuthorizer(t *testing.T) {
 // abandoned checks that Close counted one abandoned call.
 func abandoned(t *testing.T, s *server.Server) {
 	t.Helper()
-	if n := s.Stats().Abandoned; n != 1 {
+	if n := settled(func() int { return s.Stats().Abandoned }); n != 1 {
 		t.Errorf("Stats().Abandoned = %d after Close, want 1", n)
 	}
 }
@@ -368,4 +368,19 @@ func TestCloseAbandonsDeviceHandler(t *testing.T) {
 		t.Fatal("Close did not return while a device's handler blocks")
 	}
 	abandoned(t, s)
+}
+
+// settled returns abandoned() once it is 1, or its last value after a
+// while. Stats().Abandoned counts the abandoned calls that have not
+// returned yet. Right after a Close that waited its whole second, the
+// reporter may still be in a call that Close abandoned as well, counted
+// until it returns; the call the test blocks stays abandoned.
+func settled(abandoned func() int) int {
+	deadline := time.Now().Add(2 * time.Second)
+	n := abandoned()
+	for n != 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+		n = abandoned()
+	}
+	return n
 }
