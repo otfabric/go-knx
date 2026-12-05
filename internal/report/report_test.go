@@ -25,6 +25,7 @@ type recorder struct {
 	calls   []string
 	block   chan struct{}
 	entered chan struct{}
+	at      []net.Addr // the addresses of OnDropped
 }
 
 func (r *recorder) add(s string) {
@@ -61,7 +62,12 @@ func (r *recorder) OnFrameSent(net.Addr, uint16, int)     { r.add("sent") }
 func (r *recorder) OnFrameReceived(net.Addr, uint16, int) { r.add("received") }
 func (r *recorder) OnDecodeError(net.Addr, error)         { r.add("decode") }
 func (r *recorder) OnRetransmit(net.Addr, uint8)          { r.add("retransmit") }
-func (r *recorder) OnDropped(_ net.Addr, reason string)   { r.add("dropped " + reason) }
+func (r *recorder) OnDropped(a net.Addr, reason string) {
+	r.mu.Lock()
+	r.at = append(r.at, a)
+	r.mu.Unlock()
+	r.add("dropped " + reason)
+}
 
 func all(l knx.Logger, m knx.Metrics) {
 	l.Debugf("d%d", 1)
@@ -138,10 +144,16 @@ func TestReporterNop(t *testing.T) {
 
 // TestReporterDrops: reports that find the queue full are dropped,
 // counted, and announced at warning level and through OnDropped once the
-// reporter caught up.
+// reporter caught up, for the local address (nil without one).
 func TestReporterDrops(t *testing.T) {
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3671}
+	t.Run("local", func(t *testing.T) { reporterDrops(t, func() net.Addr { return addr }, addr) })
+	t.Run("no local", func(t *testing.T) { reporterDrops(t, nil, nil) })
+}
+
+func reporterDrops(t *testing.T, local func() net.Addr, want net.Addr) {
 	rec := &recorder{block: make(chan struct{}), entered: make(chan struct{}, 1)}
-	r := New("x: ", rec, rec, func() net.Addr { return &net.UDPAddr{} }, nil)
+	r := New("x: ", rec, rec, local, nil)
 	r.Start()
 	l := r.Logger()
 	l.Debugf("block")
@@ -160,6 +172,11 @@ func TestReporterDrops(t *testing.T) {
 	}
 	if got[len(got)-1] != "dropped reports" {
 		t.Errorf("last call %q, want OnDropped reports", got[len(got)-1])
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.at) != 1 || rec.at[0] != want {
+		t.Errorf("OnDropped for %v, want [%v]", rec.at, want)
 	}
 }
 

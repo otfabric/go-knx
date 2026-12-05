@@ -4,12 +4,14 @@ package tunnel_test
 
 import (
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/otfabric/go-knx"
 	"github.com/otfabric/go-knx/internal/fakeknx"
+	"github.com/otfabric/go-knx/internal/report"
 	"github.com/otfabric/go-knx/knxnetip"
 	"github.com/otfabric/go-knx/tunnel"
 )
@@ -180,5 +182,56 @@ func TestCloseAbandonsLogger(t *testing.T) {
 	}
 	if n := f.c.Stats().Abandoned; n != 1 {
 		t.Errorf("Stats().Abandoned = %d, want 1", n)
+	}
+}
+
+// dropMetrics blocks in OnFrameReceived while armed, until released, and
+// records the addresses of OnDropped "reports".
+type dropMetrics struct {
+	knx.NopMetrics
+	armed   atomic.Bool
+	release chan struct{}
+	mu      sync.Mutex
+	at      []net.Addr
+}
+
+func (m *dropMetrics) OnFrameReceived(net.Addr, uint16, int) {
+	if m.armed.Load() {
+		<-m.release
+	}
+}
+
+func (m *dropMetrics) OnDropped(a net.Addr, reason string) {
+	if reason != "reports" {
+		return
+	}
+	m.mu.Lock()
+	m.at = append(m.at, a)
+	m.mu.Unlock()
+}
+
+// The reports the reporter drops are announced through OnDropped
+// "reports" for the server's address.
+func TestReportsDroppedForServer(t *testing.T) {
+	m := &dropMetrics{release: make(chan struct{})}
+	f := dial(t, tunnel.WithMetrics(m), tunnel.WithQueueSize(1))
+	m.armed.Store(true)
+	// Each indication is answered by an acknowledgement after the reader
+	// took it: the datagrams do not pile up in the receive buffer.
+	for i := 0; f.c.Stats().ReportsDropped == 0; i++ {
+		if i == 4*report.Queue {
+			t.Fatalf("no report dropped after %d indications", i)
+		}
+		f.inbound(uint8(i), indication(byte(i)))
+		fakeknx.Expect[*knxnetip.TunnellingAck](f.p, wait)
+	}
+	m.armed.Store(false)
+	close(m.release)
+	f.c.Close()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	want := net.UDPAddrFromAddrPort(f.p.Addr())
+	if len(m.at) != 1 || m.at[0].String() != want.String() {
+		t.Fatalf("OnDropped reports for %v, want [%v]", m.at, want)
 	}
 }

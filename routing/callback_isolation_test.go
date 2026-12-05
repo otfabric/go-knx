@@ -5,12 +5,14 @@ package routing_test
 import (
 	"net"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/otfabric/go-knx"
 	"github.com/otfabric/go-knx/internal/fakeknx"
+	"github.com/otfabric/go-knx/internal/report"
 	"github.com/otfabric/go-knx/knxnetip"
 	"github.com/otfabric/go-knx/routing"
 )
@@ -80,5 +82,55 @@ func TestCloseAbandonsMetrics(t *testing.T) {
 	}
 	if n := c.Stats().Abandoned; n != 1 {
 		t.Errorf("Stats().Abandoned = %d, want 1", n)
+	}
+}
+
+// sentMetrics blocks in OnFrameSent while armed, until released, and
+// records the addresses of OnDropped "reports".
+type sentMetrics struct {
+	knx.NopMetrics
+	armed   atomic.Bool
+	release chan struct{}
+	mu      sync.Mutex
+	at      []net.Addr
+}
+
+func (m *sentMetrics) OnFrameSent(net.Addr, uint16, int) {
+	if m.armed.Load() {
+		<-m.release
+	}
+}
+
+func (m *sentMetrics) OnDropped(a net.Addr, reason string) {
+	if reason != "reports" {
+		return
+	}
+	m.mu.Lock()
+	m.at = append(m.at, a)
+	m.mu.Unlock()
+}
+
+// The reports the reporter drops are announced through OnDropped
+// "reports" for the multicast group.
+func TestReportsDroppedForGroup(t *testing.T) {
+	m := &sentMetrics{release: make(chan struct{})}
+	c, _, g, _ := listen(t, routing.WithMetrics(m), routing.WithRate(0))
+	m.armed.Store(true)
+	for i := 0; c.Stats().ReportsDropped == 0; i++ {
+		if i == 4*report.Queue {
+			t.Fatalf("no report dropped after %d sends", i)
+		}
+		if err := c.Send(ctx(t), frame(byte(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.armed.Store(false)
+	close(m.release)
+	c.Close()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	want := net.UDPAddrFromAddrPort(g)
+	if len(m.at) != 1 || m.at[0].String() != want.String() {
+		t.Fatalf("OnDropped reports for %v, want [%v]", m.at, want)
 	}
 }
