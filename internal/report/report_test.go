@@ -200,8 +200,14 @@ func TestReporterStopAbandons(t *testing.T) {
 	if n := r.Abandoned(); n != 1 {
 		t.Fatalf("Abandoned() = %d, want 1", n)
 	}
+	if n := r.AbandonedTotal(); n != 1 {
+		t.Fatalf("AbandonedTotal() = %d, want 1", n)
+	}
 	close(rec.block)
 	eventually(t, "the abandoned call to end", func() bool { return r.Abandoned() == 0 })
+	if n := r.AbandonedTotal(); n != 1 {
+		t.Errorf("AbandonedTotal() = %d after the call returned, want 1 still", n)
+	}
 	eventually(t, "the queued reports to be dropped", func() bool { return r.Dropped() == 2 })
 	for _, c := range rec.got() {
 		if c == "I a" || c == "I b" {

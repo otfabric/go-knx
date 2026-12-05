@@ -381,7 +381,7 @@ WithSessionKeepAlive sets the idle time after which a KNX IP Secure session ([Wi
 func WithStateHandler(f func(knx.State, error)) Option
 ```
 
-WithStateHandler calls f on every state change, with the error that caused it (nil for a normal change). f runs on a goroutine of the Conn's own, one change after another in order; no goroutine of the tunnel (its reader, its supervisor, a Send) waits for it. The changes wait in a queue of 16; one that finds it full is dropped and counted (Conn.Stats; Conn.State has the current state). Close waits for the changes made before it, the final StateClosed included, at most one second, then abandons f (counted in Conn.Stats). f may call the Conn's methods; Close from f returns after that second. An f that does not return normally (a panic, runtime.Goexit) is stopped there and logged at error level with its stack; the Conn goes on as if it had returned.
+WithStateHandler calls f on every state change, with the error that caused it (nil for a normal change). f runs on a goroutine of the Conn's own, one change after another in order; no goroutine of the tunnel (its reader, its supervisor, a Send) waits for it. The changes wait in a queue of 16; one that finds it full is dropped and counted (Conn.Stats; Conn.State has the current state). Close waits for the changes made before it, the final StateClosed included, at most one second, then abandons f (counted in Conn.Stats). f may call the Conn's methods; Close called on a goroutine the library runs application code on (f, or a callback of another Conn, client or server) does not wait for f in progress: it abandons it, drops the changes queued, both counted, and returns promptly. An f that does not return normally (a panic, runtime.Goexit) is stopped there and logged at error level with its stack; the Conn goes on as if it had returned.
 
 #### func WithTCP
 
@@ -415,6 +415,10 @@ type Stats struct {
 	// handler that Close stopped waiting for and that have not returned
 	// yet.
 	Abandoned int
+	// AbandonedTotal counts the calls that Close stopped waiting for,
+	// returned or not: unlike Abandoned, a gauge that falls as the calls
+	// return, it never falls.
+	AbandonedTotal uint64
 }
 ```
 

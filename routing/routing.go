@@ -261,11 +261,15 @@ type Stats struct {
 	// Abandoned counts the calls of the logger or the metrics that Close
 	// stopped waiting for and that have not returned yet.
 	Abandoned int
+	// AbandonedTotal counts the calls that Close stopped waiting for,
+	// returned or not: unlike Abandoned, a gauge that falls as the calls
+	// return, it never falls.
+	AbandonedTotal uint64
 }
 
 // Stats returns the Conn's Stats.
 func (c *Conn) Stats() Stats {
-	return Stats{ReportsDropped: c.rep.Dropped(), Abandoned: c.rep.Abandoned()}
+	return Stats{ReportsDropped: c.rep.Dropped(), Abandoned: c.rep.Abandoned(), AbandonedTotal: c.rep.AbandonedTotal()}
 }
 
 // Listen joins the routing multicast group. With [WithSecure] it returns

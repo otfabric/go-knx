@@ -33,13 +33,27 @@ while the application's code runs. Where each callback runs:
 `Close` waits for what the table says at most one second
 (`report.StopWait`) in all. Then it stops waiting: a call still in
 progress is abandoned, and what was still queued is dropped without a
-call; both are counted in `Stats()` of the type (`Abandoned` counts the
-abandoned calls until they return), and the library's own goroutines
-have ended when `Close` returns. A callback may call `Close`: it returns
-after that second, having abandoned the callback that called it. A
-decision that `Close` abandons refuses (`server.ErrDecisionEnded`).
+call; both are counted in `Stats()` of the type. `Abandoned` is a gauge
+of the abandoned calls that have not returned yet; `AbandonedTotal`
+counts every abandoned call and never falls. The library's own goroutines
+have ended when `Close` returns. A callback may call `Close`: called on
+a goroutine the library runs application code on, `Close` does not wait
+for the calls in progress of the kinds in the table (the callback that
+called it may be among them). It abandons them at once, drops what was
+queued for them, counts both in `Stats()`, and returns promptly; the
+abandoned calls end on their own, and nothing of that type is called
+after `Close` returns. The library recognises such a goroutine by its
+stack, without goroutine identifiers, and not by instance: `Close` of
+one client, server or Conn called from a callback of another behaves
+the same way. A goroutine that is not recognised gets the bounded wait,
+never an unbounded one: a callback that calls `Close` from another
+goroutine and waits for it, or a logger or metrics method that calls
+`Close`, makes `Close` return after the second, with what it abandoned
+counted. A decision that `Close` abandons refuses
+(`server.ErrDecisionEnded`).
 `secure.RoutingTimer.Stop` waits for a send function in progress at most
-one second likewise (`RoutingTimer.Abandoned`).
+one second likewise (`RoutingTimer.Abandoned`, a gauge, and
+`RoutingTimer.AbandonedTotal`).
 
 Each call runs on a goroutine of its own (`internal/guard`), so that a
 callback that panics or calls `runtime.Goexit` ends only that goroutine.

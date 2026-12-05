@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net"
 	"reflect"
+	"runtime"
 	"runtime/debug"
 	"sync"
 
@@ -58,11 +59,22 @@ func Run(name string, fn func()) *Failure {
 }
 
 // Calls counts the calls of application code that a component stopped
-// waiting for (RunUntil) and that have not returned yet: the execution it
-// abandoned. The zero value is ready to use.
+// waiting for (RunUntil): those that have not returned yet (Abandoned, a
+// gauge) and all of them (AbandonedTotal, which never falls). The zero
+// value is ready to use.
 type Calls struct {
 	mu        sync.Mutex
 	abandoned int
+	total     uint64
+	running   int // calls in progress, abandoned or not
+}
+
+// Running returns how many calls are in progress: started and not
+// returned, abandoned or not.
+func (c *Calls) Running() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.running
 }
 
 // Abandoned returns how many calls were abandoned and still run.
@@ -73,6 +85,17 @@ func (c *Calls) Abandoned() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.abandoned
+}
+
+// AbandonedTotal returns how many calls were abandoned in all, returned
+// or not.
+func (c *Calls) AbandonedTotal() uint64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.total
 }
 
 // call is one call of RunUntil; Calls.mu guards it.
@@ -95,26 +118,10 @@ func RunUntil(name string, stop <-chan struct{}, calls *Calls, fn func()) (fail 
 	}
 	st := &call{}
 	done := make(chan *Failure, 1)
-	go func() {
-		returned := false
-		defer func() {
-			var f *Failure
-			if r := recover(); r != nil {
-				f = &Failure{Name: name, Value: r, Stack: debug.Stack()}
-			} else if !returned {
-				f = &Failure{Name: name, Value: ErrGoexit, Stack: debug.Stack()}
-			}
-			calls.mu.Lock()
-			st.finished = true
-			if st.abandoned {
-				calls.abandoned--
-			}
-			calls.mu.Unlock()
-			done <- f
-		}()
-		fn()
-		returned = true
-	}()
+	calls.mu.Lock()
+	calls.running++
+	calls.mu.Unlock()
+	go callback(name, calls, st, done, fn)
 	select {
 	case f := <-done:
 		return f, false
@@ -128,8 +135,74 @@ func RunUntil(name string, stop <-chan struct{}, calls *Calls, fn func()) (fail 
 	}
 	st.abandoned = true
 	calls.abandoned++
+	calls.total++
 	calls.mu.Unlock()
 	return nil, true
+}
+
+// callback is the goroutine of a call of RunUntil: it calls fn and
+// reports how it ended on done. OnCallbackGoroutine finds it on the stack,
+// so it is never inlined.
+//
+//go:noinline
+func callback(name string, calls *Calls, st *call, done chan<- *Failure, fn func()) {
+	returned := false
+	defer func() {
+		var f *Failure
+		if r := recover(); r != nil {
+			f = &Failure{Name: name, Value: r, Stack: debug.Stack()}
+		} else if !returned {
+			f = &Failure{Name: name, Value: ErrGoexit, Stack: debug.Stack()}
+		}
+		calls.mu.Lock()
+		st.finished = true
+		calls.running--
+		if st.abandoned {
+			calls.abandoned--
+		}
+		calls.mu.Unlock()
+		done <- f
+	}()
+	fn()
+	returned = true
+}
+
+// callbackEntry is the entry address of callback.
+var callbackEntry = reflect.ValueOf(callback).Pointer()
+
+// OnCallbackGoroutine reports whether the calling goroutine is one that
+// RunUntil started for a call of application code: whether the caller
+// runs, directly or through calls of its own, inside such a call. A
+// goroutine that the application's code started is not one. Close uses it
+// so as not to wait for the call that called it. It reads the caller's
+// stack (runtime.Callers, the whole stack, and compares the entry of each
+// frame with callback's): call it once per Close, not per frame.
+//
+// It does not say whose call it is: Close of one instance called from a
+// call of another abandons its calls in progress at once as well, counted
+// as any abandoned call. A miss is safe: Close then waits as for a call
+// from any other goroutine, at most report.StopWait, and counts what it
+// abandons. The stack walk stays in this package.
+func OnCallbackGoroutine() bool {
+	pcs := make([]uintptr, 64)
+	for {
+		n := runtime.Callers(1, pcs)
+		if n < len(pcs) {
+			pcs = pcs[:n]
+			break
+		}
+		pcs = make([]uintptr, 2*len(pcs))
+	}
+	frames := runtime.CallersFrames(pcs)
+	for {
+		f, more := frames.Next()
+		if f.Entry == callbackEntry {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
 }
 
 // Report logs fail through l at error level, with the value the call

@@ -123,11 +123,16 @@ type Stats struct {
 	// handler that Close stopped waiting for and that have not returned
 	// yet.
 	Abandoned int
+	// AbandonedTotal counts the calls that Close stopped waiting for,
+	// returned or not: unlike Abandoned, a gauge that falls as the calls
+	// return, it never falls.
+	AbandonedTotal uint64
 }
 
 // Stats returns the Conn's Stats.
 func (c *Conn) Stats() Stats {
-	return Stats{ReportsDropped: c.rep.Dropped(), StatesDropped: c.states.Dropped(), Abandoned: c.rep.Abandoned() + c.states.Abandoned()}
+	return Stats{ReportsDropped: c.rep.Dropped(), StatesDropped: c.states.Dropped(), Abandoned: c.rep.Abandoned() + c.states.Abandoned(),
+		AbandonedTotal: c.rep.AbandonedTotal() + c.states.AbandonedTotal()}
 }
 
 type lostEvent struct {
@@ -1197,6 +1202,7 @@ func (c *Conn) Close() error {
 const closeWriteTimeout = time.Second
 
 func (c *Conn) shutdown(cause error) {
+	self := guard.OnCallbackGoroutine()
 	c.closeMu.Do(func() {
 		// The supervisor ends first: a reconnection it runs disconnects
 		// the channel the server opens for it, and one that completed
@@ -1238,7 +1244,12 @@ func (c *Conn) shutdown(cause error) {
 		// Close returns, within report.StopWait; past it Close abandons
 		// them, counted (Stats).
 		deadline := time.Now().Add(report.StopWait)
-		c.states.Stop(deadline)
+		states := deadline
+		if self && c.states.Running() > 0 {
+			// Close from the state handler: not waited for.
+			states = time.Now()
+		}
+		c.states.Stop(states)
 		c.rep.Stop(deadline)
 		close(c.done)
 	})

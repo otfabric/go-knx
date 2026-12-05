@@ -76,10 +76,16 @@ type Reporter struct {
 	done    chan struct{}
 	stop    chan struct{} // closed when Stop abandons the reporter
 
-	dropped   atomic.Uint64 // dropped since the last report of them
-	total     atomic.Uint64 // dropped in all
-	abandoned atomic.Bool   // Stop stopped waiting
-	inApp     atomic.Bool   // the reporter is in a call of the application
+	dropped atomic.Uint64 // dropped since the last report of them
+	total   atomic.Uint64 // dropped in all
+
+	// amu orders the reporter's entering a call of the application with
+	// Stop's abandoning it: a call is either abandoned by Stop (counted
+	// in abandonedTotal) or not started.
+	amu            sync.Mutex
+	abandoned      atomic.Bool   // Stop stopped waiting
+	inApp          atomic.Bool   // the reporter is in a call of the application
+	abandonedTotal atomic.Uint64 // calls of the application Stop abandoned
 }
 
 // New returns a reporter of log and metrics, which the caller has
@@ -171,8 +177,32 @@ func (r *Reporter) Stop(deadline time.Time) {
 		return
 	default:
 	}
+	r.amu.Lock()
 	r.abandoned.Store(true)
+	if r.inApp.Load() {
+		r.abandonedTotal.Add(1)
+	}
+	r.amu.Unlock()
 	close(r.stop)
+}
+
+// enter marks the reporter as in a call of the application; false, and
+// nothing marked, once Stop abandoned the reporter.
+func (r *Reporter) enter() bool {
+	r.amu.Lock()
+	defer r.amu.Unlock()
+	if r.abandoned.Load() {
+		return false
+	}
+	r.inApp.Store(true)
+	return true
+}
+
+// leave marks the end of the call that enter marked.
+func (r *Reporter) leave() {
+	r.amu.Lock()
+	r.inApp.Store(false)
+	r.amu.Unlock()
 }
 
 // Dropped returns how many reports were dropped: at a full queue, or
@@ -180,13 +210,17 @@ func (r *Reporter) Stop(deadline time.Time) {
 func (r *Reporter) Dropped() uint64 { return r.total.Load() }
 
 // Abandoned returns 1 while a call of the application that Stop stopped
-// waiting for still runs, otherwise 0.
+// waiting for still runs, otherwise 0: a gauge.
 func (r *Reporter) Abandoned() int {
 	if r.abandoned.Load() && r.inApp.Load() {
 		return 1
 	}
 	return 0
 }
+
+// AbandonedTotal returns how many calls of the application Stop stopped
+// waiting for, returned or not (0 or 1): it never falls.
+func (r *Reporter) AbandonedTotal() uint64 { return r.abandonedTotal.Load() }
 
 // run makes the reports until the queue is closed. A logger or metrics
 // method that ends the goroutine with runtime.Goexit ends this one only:
@@ -201,7 +235,7 @@ func (r *Reporter) run() {
 		if p := recover(); p != nil {
 			panic(p)
 		}
-		r.inApp.Store(false)
+		r.leave()
 		fail := &guard.Failure{Name: "knx.Logger or knx.Metrics on a reporter", Value: guard.ErrGoexit, Stack: debug.Stack()}
 		go func() {
 			// A logger that fails here has nowhere else to report to.
@@ -210,29 +244,29 @@ func (r *Reporter) run() {
 		}()
 	}()
 	for x := range r.q {
-		if r.abandoned.Load() {
+		if !r.enter() {
 			r.total.Add(1)
 			continue
 		}
-		r.inApp.Store(true)
 		r.make(x)
-		r.inApp.Store(false)
+		r.leave()
 		if len(r.q) == 0 {
 			r.flush()
 		}
 	}
-	if !r.abandoned.Load() {
-		r.flush()
-	}
+	r.flush()
 	returned = true
 	close(r.done)
 }
 
 // flush reports the reports dropped since it last did, then calls idle;
-// inApp is set while it calls the application.
+// inApp is set while it calls the application. Once Stop abandoned the
+// reporter it does nothing.
 func (r *Reporter) flush() {
-	r.inApp.Store(true)
-	defer r.inApp.Store(false)
+	if !r.enter() {
+		return
+	}
+	defer r.leave()
 	if n := r.dropped.Swap(0); n > 0 {
 		r.log.Warnf(r.prefix+"%d reports to the logger, metrics or event hook dropped: they did not keep up", n)
 		r.met.OnDropped(r.local(), "reports")

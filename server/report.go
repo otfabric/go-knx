@@ -37,6 +37,10 @@ type Stats struct {
 	// Close stopped waiting for and that have not returned yet. They end
 	// on their own goroutines; what they return changes nothing.
 	Abandoned int
+	// AbandonedTotal counts the calls of application code that Close
+	// stopped waiting for, returned or not: unlike Abandoned, a gauge
+	// that falls as the calls return, it never falls.
+	AbandonedTotal uint64
 }
 
 // Stats returns the server's Stats.
@@ -45,6 +49,7 @@ func (s *Server) Stats() Stats {
 		ReportsDropped: s.rep.Dropped(),
 		EventsDropped:  s.events.Dropped(),
 		Abandoned:      s.calls.Abandoned() + s.rep.Abandoned() + s.events.Abandoned(),
+		AbandonedTotal: s.calls.AbandonedTotal() + s.rep.AbandonedTotal() + s.events.AbandonedTotal(),
 	}
 }
 
@@ -75,9 +80,9 @@ func (s *Server) event(e Event) {
 	guard.Report(s.o.logger, guard.Run("server.WithEvents", func() { f(e) }))
 }
 
-// stopReporting stops the event delivery and then the reporter, which
-// makes the event delivery's log entries, within StopWait together.
-func (s *Server) stopReporting(deadline time.Time) {
-	s.events.Stop(deadline)
+// stopReporting stops the event delivery until events and then the
+// reporter, which makes the event delivery's log entries, until deadline.
+func (s *Server) stopReporting(events, deadline time.Time) {
+	s.events.Stop(events)
 	s.rep.Stop(deadline)
 }

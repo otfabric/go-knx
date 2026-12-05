@@ -268,6 +268,7 @@ type RoutingTimer struct {
 	// notifies being sent from the notify timer
 	// closed when sending drops to 0 while Stop waits
 	// Stop stopped waiting for a notify being sent
+	// notifies Stop stopped waiting for, in all
 	// last value returned by Next
 
 }
@@ -289,7 +290,15 @@ NewRoutingTimer returns a timer for the backbone key. serial is the KNX serial n
 func (r *RoutingTimer) Abandoned() int
 ```
 
-Abandoned returns how many calls of the send function Stop stopped waiting for that have not returned yet.
+Abandoned returns how many calls of the send function Stop stopped waiting for that have not returned yet: a gauge, 0 once they returned (AbandonedTotal keeps the count).
+
+#### func (RoutingTimer) AbandonedTotal
+
+```go
+func (r *RoutingTimer) AbandonedTotal() uint64
+```
+
+AbandonedTotal returns how many calls of the send function Stop stopped waiting for, returned or not: unlike Abandoned, it never falls.
 
 #### func (RoutingTimer) Accept
 

@@ -129,6 +129,11 @@ type Client struct {
 	closeErr    error
 	inLink      atomic.Int32
 	abandoned   atomic.Bool // Close stopped waiting for the link
+	// linkMu orders a call of the link's starting with Close's
+	// abandoning the link, so that each call in progress then or started
+	// after is counted once in linkAbandoned.
+	linkMu        sync.Mutex
+	linkAbandoned uint64
 
 	// rep calls the application's logger, hookQ its OnTelegram
 	// callbacks, each on a goroutine of its own: the reader and the
@@ -161,15 +166,52 @@ type Stats struct {
 	// OnTelegram callback, the link's Receive or Send) that Close stopped
 	// waiting for and that have not returned yet.
 	Abandoned int
+	// AbandonedTotal counts the calls that Close stopped waiting for,
+	// returned or not: unlike Abandoned, a gauge that falls as the calls
+	// return, it never falls.
+	AbandonedTotal uint64
 }
 
 // Stats returns the client's Stats.
 func (c *Client) Stats() Stats {
-	st := Stats{ReportsDropped: c.rep.Dropped(), TelegramsDropped: c.hookQ.Dropped(), Abandoned: c.rep.Abandoned() + c.hookQ.Abandoned()}
+	st := Stats{ReportsDropped: c.rep.Dropped(), TelegramsDropped: c.hookQ.Dropped(), Abandoned: c.rep.Abandoned() + c.hookQ.Abandoned(),
+		AbandonedTotal: c.rep.AbandonedTotal() + c.hookQ.AbandonedTotal()}
+	c.linkMu.Lock()
 	if c.abandoned.Load() {
 		st.Abandoned += int(c.inLink.Load())
 	}
+	st.AbandonedTotal += c.linkAbandoned
+	c.linkMu.Unlock()
 	return st
+}
+
+// enterLink counts a call of the link in progress, and as abandoned when
+// Close abandoned the link already.
+func (c *Client) enterLink() {
+	c.linkMu.Lock()
+	c.inLink.Add(1)
+	if c.abandoned.Load() {
+		c.linkAbandoned++
+	}
+	c.linkMu.Unlock()
+}
+
+// leaveLink ends the count of enterLink.
+func (c *Client) leaveLink() {
+	c.linkMu.Lock()
+	c.inLink.Add(-1)
+	c.linkMu.Unlock()
+}
+
+// abandonLink stops Close's waiting for the link: the calls in progress
+// are abandoned, counted.
+func (c *Client) abandonLink() {
+	c.linkMu.Lock()
+	if !c.abandoned.Load() {
+		c.abandoned.Store(true)
+		c.linkAbandoned += uint64(c.inLink.Load())
+	}
+	c.linkMu.Unlock()
 }
 
 // Option configures a Client.
@@ -278,10 +320,14 @@ func (c *Client) Err() error {
 // a link whose Receive or Send does not return, or a callback that does
 // not, is abandoned then and counted (Stats.Abandoned); the subscriptions
 // end and Done is closed either way. Close may be called from an
-// OnTelegram callback: it returns after that bound. A second Close waits
-// for the first and returns nil.
+// OnTelegram callback: called on a goroutine the library runs
+// application code on (a callback of this client, or of another client,
+// server or Conn), it does not wait for the callbacks, abandons the one
+// in progress, drops the telegrams queued for them (both counted) and
+// returns promptly. A second Close waits for the first and returns nil.
 func (c *Client) Close() error {
 	first := false
+	self := guard.OnCallbackGoroutine()
 	c.once.Do(func() {
 		first = true
 		c.closeErr = c.link.Close()
@@ -293,7 +339,7 @@ func (c *Client) Close() error {
 			select {
 			case <-ch:
 			case <-t.C:
-				c.abandoned.Store(true)
+				c.abandonLink()
 			}
 			if c.abandoned.Load() {
 				break
@@ -302,7 +348,11 @@ func (c *Client) Close() error {
 		if c.abandoned.Load() {
 			c.stopReading()
 		}
-		c.hookQ.Stop(deadline)
+		hooks := deadline
+		if self && c.hookQ.Running() > 0 {
+			hooks = time.Now()
+		}
+		c.hookQ.Stop(hooks)
 		c.rep.Stop(deadline)
 		close(c.closed)
 	})
@@ -553,11 +603,10 @@ func (c *Client) read(ctx context.Context, g knx.GroupAddress, first bool, opts 
 // OnTelegramQueue, one entry per callback; one that finds it full is not
 // given to that callback, counted (Stats.TelegramsDropped), and the next
 // telegram it gets says how many it missed (Telegram.LostBefore). f may
-// call the client's methods, Close included: Close waits for the
-// callbacks queued before it at most one second, then abandons them
-// (counted in Stats). An f that does not return normally is stopped there
-// and logged at error level with its stack; the client goes on as if f
-// had returned.
+// call the client's methods, Close included: Close does not wait for the
+// callback that called it. An f that does not return normally is stopped
+// there and logged at error level with its stack; the client goes on as
+// if f had returned.
 func (c *Client) OnTelegram(f func(Telegram)) (remove func()) {
 	c.mu.Lock()
 	c.hookID++
@@ -705,9 +754,9 @@ func (c *Client) answerLoop(ctx context.Context) {
 			return
 		case res := <-c.answers:
 			sctx, cancel := context.WithTimeout(ctx, answerTimeout)
-			c.inLink.Add(1)
+			c.enterLink()
 			err := c.link.Send(sctx, res)
-			c.inLink.Add(-1)
+			c.leaveLink()
 			cancel()
 			if ctx.Err() != nil {
 				return
@@ -788,9 +837,9 @@ func (c *Client) readLoop(ctx context.Context) {
 	defer close(c.readerDone)
 	defer c.stopReading()
 	for {
-		c.inLink.Add(1)
+		c.enterLink()
 		f, err := c.link.Receive(ctx)
-		c.inLink.Add(-1)
+		c.leaveLink()
 		if err == nil && ctx.Err() != nil {
 			// Closed while Receive ran: nothing more is delivered.
 			return

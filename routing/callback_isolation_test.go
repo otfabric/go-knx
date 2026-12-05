@@ -23,7 +23,11 @@ type decodeMetrics struct {
 	goexit  bool
 	entered chan struct{}
 	release chan struct{}
+	once    sync.Once
 }
+
+// unblock releases the blocked method, once.
+func (m *decodeMetrics) unblock() { m.once.Do(func() { close(m.release) }) }
 
 func (m *decodeMetrics) OnDecodeError(net.Addr, error) {
 	if !m.armed.Load() {
@@ -43,7 +47,7 @@ func (m *decodeMetrics) OnDecodeError(net.Addr, error) {
 func routingReader(t *testing.T, goexit bool) (*routing.Conn, *decodeMetrics) {
 	m := &decodeMetrics{goexit: goexit, entered: make(chan struct{}, 1), release: make(chan struct{})}
 	c, _, _, local := listen(t, routing.WithMetrics(m))
-	t.Cleanup(func() { close(m.release) })
+	t.Cleanup(m.unblock)
 	m.armed.Store(true)
 	// An undecodable datagram.
 	fakeknx.Listen(t).SendRaw(local, []byte{1, 2, 3})
@@ -72,7 +76,7 @@ func TestReaderSurvivesGoexit(t *testing.T) {
 // C11: Close does not wait for a metrics method that does not return: it
 // is abandoned and counted.
 func TestCloseAbandonsMetrics(t *testing.T) {
-	c, _ := routingReader(t, false)
+	c, m := routingReader(t, false)
 	done := make(chan struct{})
 	go func() { c.Close(); close(done) }()
 	select {
@@ -82,6 +86,12 @@ func TestCloseAbandonsMetrics(t *testing.T) {
 	}
 	if n := c.Stats().Abandoned; n != 1 {
 		t.Errorf("Stats().Abandoned = %d, want 1", n)
+	}
+	// The gauge falls once the method returned; the total stays.
+	m.unblock()
+	eventually(t, "the abandoned method to return", func() bool { return c.Stats().Abandoned == 0 })
+	if n := c.Stats().AbandonedTotal; n != 1 {
+		t.Errorf("Stats().AbandonedTotal = %d after the method returned, want 1 still", n)
 	}
 }
 

@@ -17,20 +17,33 @@ import (
 	"github.com/otfabric/go-knx/cemi"
 	"github.com/otfabric/go-knx/device"
 	"github.com/otfabric/go-knx/internal/fakeknx"
+	"github.com/otfabric/go-knx/internal/report"
 	"github.com/otfabric/go-knx/knxnetip"
 	"github.com/otfabric/go-knx/server"
 	"github.com/otfabric/go-knx/tunnel"
 )
 
-// returnsWithin runs f and reports whether it returned within d.
-func returnsWithin(d time.Duration, f func()) bool {
-	done := make(chan struct{})
-	go func() { defer close(done); f() }()
-	select {
-	case <-done:
-		return true
-	case <-time.After(d):
-		return false
+// closeTook runs Close and returns how long it took.
+func closeTook(close func()) time.Duration {
+	start := time.Now()
+	close()
+	return time.Since(start)
+}
+
+// prompt fails unless d is well within report.StopWait.
+func prompt(t *testing.T, d time.Duration) {
+	t.Helper()
+	if d >= report.StopWait/2 {
+		t.Errorf("Close from the callback took %v, want well under %v", d, report.StopWait)
+	}
+}
+
+// bounded fails unless d is report.StopWait or a little more: Close
+// waited for the blocked callback, and no longer.
+func bounded(t *testing.T, d time.Duration) {
+	t.Helper()
+	if d < report.StopWait-50*time.Millisecond || d > 3*time.Second {
+		t.Errorf("Close took %v, want about %v", d, report.StopWait)
 	}
 }
 
@@ -100,40 +113,176 @@ func janitorRepetition(t *testing.T, block bool) {
 	}
 }
 
-// C4: Close called from the event hook returns: it stops waiting for the
-// hook that called it after report.StopWait.
+// C4: Close called from the event hook does not wait for the hook: it
+// returns well within report.StopWait.
 func TestCloseFromEventHook(t *testing.T) {
 	var srv atomic.Pointer[server.Server]
-	closed := make(chan struct{})
+	took := make(chan time.Duration, 1)
 	var once sync.Once
 	s, _ := start(t, server.WithEvents(func(e server.Event) {
 		if e.Kind == server.EventConnected {
-			once.Do(func() { srv.Load().Close(); close(closed) })
+			once.Do(func() { took <- closeTook(func() { _ = srv.Load().Close() }) })
 		}
 	}))
 	srv.Store(s)
 	newRaw(t, s).connect(knxnetip.TunnelCRI(knxnetip.TunnelLinkLayer))
-	select {
-	case <-closed:
-	case <-time.After(3 * time.Second):
-		t.Fatal("Close called from the event hook did not return")
-	}
+	prompt(t, recv(t, took, "Close from the event hook to return"))
 }
 
-// C4: Close called from a tap returns.
+// C4: Close called from a tap does not wait for the tap: it returns well
+// within report.StopWait.
 func TestCloseFromTap(t *testing.T) {
 	s, _ := start(t)
-	closed := make(chan struct{})
+	took := make(chan time.Duration, 1)
 	var once sync.Once
 	defer s.Subscribe(func(server.Telegram) {
-		once.Do(func() { s.Close(); close(closed) })
+		once.Do(func() { took <- closeTook(func() { _ = s.Close() }) })
 	})()
 	c := dialLaneClient(t, s)
 	c.send(0, 1)
-	select {
-	case <-closed:
-	case <-time.After(3 * time.Second):
-		t.Fatal("Close called from a tap did not return")
+	prompt(t, recv(t, took, "Close from a tap to return"))
+}
+
+// C4, indirect: Close from a goroutine that a tap started and waits for is
+// not recognised as the tap's own call. That miss falls back to the
+// bounded wait: Close returns after report.StopWait, having abandoned the
+// tap, counted.
+func TestCloseFromGoroutineOfTap(t *testing.T) {
+	s, _ := start(t)
+	took := make(chan time.Duration, 1)
+	abandoned := make(chan int, 1)
+	var once sync.Once
+	defer s.Subscribe(func(server.Telegram) {
+		once.Do(func() {
+			done := make(chan struct{})
+			start := time.Now()
+			go func() {
+				_ = s.Close()
+				abandoned <- settled(func() int { return s.Stats().Abandoned })
+				close(done)
+			}()
+			<-done
+			took <- time.Since(start)
+		})
+	})()
+	c := dialLaneClient(t, s)
+	c.send(0, 1)
+	bounded(t, recv(t, took, "Close to return"))
+	if n := <-abandoned; n != 1 {
+		t.Errorf("Stats().Abandoned = %d after Close, want 1", n)
+	}
+}
+
+// C11: Close from another goroutine waits for a tap that blocks, at most
+// report.StopWait.
+func TestCloseWaitsForTap(t *testing.T) {
+	s, _ := start(t)
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+	defer s.Subscribe(func(server.Telegram) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+	})()
+	c := dialLaneClient(t, s)
+	c.send(0, 1)
+	recv(t, entered, "the tap")
+	bounded(t, closeTook(func() { _ = s.Close() }))
+	abandoned(t, s)
+	// The gauge falls once the tap returned; the total stays. (It is 2 if
+	// Close abandoned the reporter in a call as well.)
+	total := s.Stats().AbandonedTotal
+	if total < 1 {
+		t.Errorf("Stats().AbandonedTotal = %d, want at least 1", total)
+	}
+	unblock()
+	eventually(t, "the abandoned tap to return", func() bool { return s.Stats().Abandoned == 0 })
+	if n := s.Stats().AbandonedTotal; n != total {
+		t.Errorf("Stats().AbandonedTotal = %d after the tap returned, want %d still", n, total)
+	}
+}
+
+// lateMetrics counts the calls made after closed is set.
+type lateMetrics struct {
+	closed *atomic.Bool
+	late   *atomic.Int32
+}
+
+func (m lateMetrics) count() {
+	if m.closed.Load() {
+		m.late.Add(1)
+	}
+}
+
+func (m lateMetrics) OnConnect(net.Addr, uint8)             { m.count() }
+func (m lateMetrics) OnDisconnect(net.Addr, uint8, error)   { m.count() }
+func (m lateMetrics) OnFrameSent(net.Addr, uint16, int)     { m.count() }
+func (m lateMetrics) OnFrameReceived(net.Addr, uint16, int) { m.count() }
+func (m lateMetrics) OnDecodeError(net.Addr, error)         { m.count() }
+func (m lateMetrics) OnRetransmit(net.Addr, uint8)          { m.count() }
+func (m lateMetrics) OnDropped(net.Addr, string)            { m.count() }
+
+// C4, C11: Close of one server called from a tap of another does not
+// wait for the first server's tap in progress either: it returns
+// promptly, the tap it did not wait for is counted as abandoned until it
+// returns, and nothing of that server is called after Close.
+func TestCloseFromAnotherServersTap(t *testing.T) {
+	var closed atomic.Bool
+	var late atomic.Int32
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	b, _ := start(t, server.WithMetrics(lateMetrics{&closed, &late}), server.WithEvents(func(server.Event) {
+		if closed.Load() {
+			late.Add(1)
+		}
+	}))
+	defer b.Subscribe(func(server.Telegram) {
+		if closed.Load() {
+			late.Add(1)
+		}
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+	})()
+	a, _ := start(t)
+	took := make(chan time.Duration, 1)
+	var once sync.Once
+	defer a.Subscribe(func(server.Telegram) {
+		once.Do(func() {
+			d := closeTook(func() { _ = b.Close() })
+			closed.Store(true)
+			took <- d
+		})
+	})()
+	cb := dialLaneClient(t, b)
+	cb.send(0, 1)
+	recv(t, entered, "the tap of the server closed")
+	ca := dialLaneClient(t, a)
+	ca.send(0, 1)
+	prompt(t, recv(t, took, "Close from the other server's tap to return"))
+	abandoned(t, b)
+	close(release)
+	eventually(t, "the abandoned tap to return", func() bool { return b.Stats().Abandoned == 0 })
+	if n := b.Stats().AbandonedTotal; n != 1 {
+		t.Errorf("Stats().AbandonedTotal = %d after the tap returned, want 1 still", n)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := late.Load(); n != 0 {
+		t.Fatalf("%d calls of the closed server's application code after Close", n)
 	}
 }
 
@@ -152,9 +301,7 @@ func TestCloseAbandonsTelegramAuthorizer(t *testing.T) {
 	c := dialLaneClient(t, s)
 	c.send(0, 1)
 	recv(t, entered, "the decision")
-	if !returnsWithin(3*time.Second, func() { s.Close() }) {
-		t.Fatal("Close did not return while a TelegramAuthorizer blocks")
-	}
+	bounded(t, closeTook(func() { _ = s.Close() }))
 	abandoned(t, s)
 }
 
@@ -172,9 +319,7 @@ func TestCloseAbandonsConnectAuthorizer(t *testing.T) {
 	r := newRaw(t, s)
 	r.p.Send(r.srv, &knxnetip.ConnectRequest{Control: r.p.HPAI(), Data: r.p.HPAI(), CRI: knxnetip.TunnelCRI(knxnetip.TunnelLinkLayer)})
 	recv(t, entered, "the decision")
-	if !returnsWithin(3*time.Second, func() { s.Close() }) {
-		t.Fatal("Close did not return while a ConnectAuthorizer blocks")
-	}
+	bounded(t, closeTook(func() { _ = s.Close() }))
 	abandoned(t, s)
 }
 
@@ -364,9 +509,7 @@ func TestCloseAbandonsDeviceHandler(t *testing.T) {
 	c := dialLaneClient(t, s)
 	c.send(0, 1)
 	recv(t, entered, "the device's handler")
-	if !returnsWithin(3*time.Second, func() { s.Close() }) {
-		t.Fatal("Close did not return while a device's handler blocks")
-	}
+	bounded(t, closeTook(func() { _ = s.Close() }))
 	abandoned(t, s)
 }
 

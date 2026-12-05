@@ -66,6 +66,9 @@ type Client struct {
 	// the link (Receive, Send) in progress on them.
 
 	// Close stopped waiting for the link
+	// linkMu orders a call of the link's starting with Close's
+	// abandoning the link, so that each call in progress then or started
+	// after is counted once in linkAbandoned.
 
 	// rep calls the application's logger, hookQ its OnTelegram
 	// callbacks, each on a goroutine of its own: the reader and the
@@ -106,7 +109,7 @@ New returns a client over link and starts reading it.
 func (c *Client) Close() error
 ```
 
-Close closes the link and ends the subscriptions. It waits for the reader and the answer sender to end, and for the OnTelegram callbacks and log entries queued before, at most report.StopWait (1 s) for all: a link whose Receive or Send does not return, or a callback that does not, is abandoned then and counted (Stats.Abandoned); the subscriptions end and Done is closed either way. Close may be called from an OnTelegram callback: it returns after that bound. A second Close waits for the first and returns nil.
+Close closes the link and ends the subscriptions. It waits for the reader and the answer sender to end, and for the OnTelegram callbacks and log entries queued before, at most report.StopWait (1 s) for all: a link whose Receive or Send does not return, or a callback that does not, is abandoned then and counted (Stats.Abandoned); the subscriptions end and Done is closed either way. Close may be called from an OnTelegram callback: called on a goroutine the library runs application code on (a callback of this client, or of another client, server or Conn), it does not wait for the callbacks, abandons the one in progress, drops the telegrams queued for them (both counted) and returns promptly. A second Close waits for the first and returns nil.
 
 #### func (Client) Device
 
@@ -188,7 +191,7 @@ func (c *Client) OnTelegram(f func(Telegram)) (remove func())
 
 OnTelegram calls f for every group telegram the client reads after f was added. The returned function removes it.
 
-f runs on a goroutine of the client's own, one telegram after another in order; the reader does not wait for it, so reads and Device requests are answered while f runs. The telegrams wait in a queue of OnTelegramQueue, one entry per callback; one that finds it full is not given to that callback, counted (Stats.TelegramsDropped), and the next telegram it gets says how many it missed (Telegram.LostBefore). f may call the client's methods, Close included: Close waits for the callbacks queued before it at most one second, then abandons them (counted in Stats). An f that does not return normally is stopped there and logged at error level with its stack; the client goes on as if f had returned.
+f runs on a goroutine of the client's own, one telegram after another in order; the reader does not wait for it, so reads and Device requests are answered while f runs. The telegrams wait in a queue of OnTelegramQueue, one entry per callback; one that finds it full is not given to that callback, counted (Stats.TelegramsDropped), and the next telegram it gets says how many it missed (Telegram.LostBefore). f may call the client's methods, Close included: Close does not wait for the callback that called it. An f that does not return normally is stopped there and logged at error level with its stack; the client goes on as if f had returned.
 
 #### func (Client) Stats
 
@@ -402,6 +405,10 @@ type Stats struct {
 	// OnTelegram callback, the link's Receive or Send) that Close stopped
 	// waiting for and that have not returned yet.
 	Abandoned int
+	// AbandonedTotal counts the calls that Close stopped waiting for,
+	// returned or not: unlike Abandoned, a gauge that falls as the calls
+	// return, it never falls.
+	AbandonedTotal uint64
 }
 ```
 

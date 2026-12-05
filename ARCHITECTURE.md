@@ -114,7 +114,15 @@ Each call runs on a goroutine of its own (`guard.RunUntil`), so that
 `Close` can stop waiting: it waits for the application's code in
 progress or queued before it at most `report.StopWait` (1 s), then
 abandons it, counted in `Stats()` until it returns; the library's own
-goroutines have ended when `Close` returns. A callback may call `Close`.
+goroutines have ended when `Close` returns. A callback may call `Close`,
+which recognises the goroutine it runs on (`guard.OnCallbackGoroutine`:
+the entry function of the guard's call goroutine on the caller's stack,
+no goroutine identifiers) and does not wait for the calls of that kind in
+progress: it abandons them, counted. The stack does not say whose
+callback it is, so `Close` of one instance called from a callback of
+another abandons the first instance's calls in progress the same way;
+telling them apart would need goroutine identifiers or a context
+carrying the owner, which the callbacks do not have.
 A callback that does not return normally is stopped where the library
 called it and logged at error level with its stack; the goroutine goes
 on, and a decision that did not return normally refuses.

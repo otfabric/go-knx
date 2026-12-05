@@ -102,9 +102,17 @@ func (d *Delivery[T]) Stop(deadline time.Time) {
 // queued when Stop stopped waiting.
 func (d *Delivery[T]) Dropped() uint64 { return d.dropped.Load() }
 
+// Running returns how many calls are in progress (0 or 1, and 1 more for
+// each abandoned call that still runs).
+func (d *Delivery[T]) Running() int { return d.calls.Running() }
+
 // Abandoned returns how many calls Stop stopped waiting for and still
 // run (0 or 1).
 func (d *Delivery[T]) Abandoned() int { return d.calls.Abandoned() }
+
+// AbandonedTotal returns how many calls Stop stopped waiting for in all,
+// returned or not.
+func (d *Delivery[T]) AbandonedTotal() uint64 { return d.calls.AbandonedTotal() }
 
 func (d *Delivery[T]) run() {
 	defer close(d.done)

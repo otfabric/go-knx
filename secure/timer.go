@@ -42,21 +42,22 @@ type RoutingTimer struct {
 	send    func(*knxnetip.TimerNotify)
 	start   time.Time
 
-	mu            sync.Mutex
-	offset        int64 // timer value minus local milliseconds
-	timekeeper    bool
-	schedUpdate   bool
-	authenticated bool
-	expect        *expectedNotify
-	t             *time.Timer
-	gen           uint64
-	stopped       bool
-	sending       int           // notifies being sent from the notify timer
-	idle          chan struct{} // closed when sending drops to 0 while Stop waits
-	abandoned     bool          // Stop stopped waiting for a notify being sent
-	lastTx        uint64        // last value returned by Next
-	txSeen        bool
-	seen          map[seenWrapper]struct{}
+	mu             sync.Mutex
+	offset         int64 // timer value minus local milliseconds
+	timekeeper     bool
+	schedUpdate    bool
+	authenticated  bool
+	expect         *expectedNotify
+	t              *time.Timer
+	gen            uint64
+	stopped        bool
+	sending        int           // notifies being sent from the notify timer
+	idle           chan struct{} // closed when sending drops to 0 while Stop waits
+	abandoned      bool          // Stop stopped waiting for a notify being sent
+	abandonedTotal uint64        // notifies Stop stopped waiting for, in all
+	lastTx         uint64        // last value returned by Next
+	txSeen         bool
+	seen           map[seenWrapper]struct{}
 }
 
 // expectedNotify is the synchronisation in progress: the message tag of
@@ -408,12 +409,22 @@ func (r *RoutingTimer) Stop() {
 	case <-t.C:
 		r.mu.Lock()
 		r.abandoned = r.sending > 0
+		r.abandonedTotal += uint64(r.sending)
 		r.mu.Unlock()
 	}
 }
 
+// AbandonedTotal returns how many calls of the send function Stop
+// stopped waiting for, returned or not: unlike Abandoned, it never falls.
+func (r *RoutingTimer) AbandonedTotal() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.abandonedTotal
+}
+
 // Abandoned returns how many calls of the send function Stop stopped
-// waiting for that have not returned yet.
+// waiting for that have not returned yet: a gauge, 0 once they returned
+// (AbandonedTotal keeps the count).
 func (r *RoutingTimer) Abandoned() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()

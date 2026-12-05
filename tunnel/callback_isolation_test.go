@@ -85,29 +85,66 @@ func TestCloseAbandonsStateHandler(t *testing.T) {
 			<-release
 		}
 	}))
-	t.Cleanup(func() { close(release) })
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
 	f.lose()
 	select {
 	case <-entered:
 	case <-time.After(wait):
 		t.Fatal("no reconnection")
 	}
-	done := make(chan struct{})
-	go func() { f.c.Close(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("Close did not return while the state handler blocks")
-	}
+	bounded(t, closeTook(func() { _ = f.c.Close() }))
 	if n := settled(func() int { return f.c.Stats().Abandoned }); n != 1 {
 		t.Errorf("Stats().Abandoned = %d, want 1", n)
 	}
+	// The gauge falls once the handler returned; the total stays. (It is
+	// 2 if Close abandoned the reporter in a call as well.)
+	total := f.c.Stats().AbandonedTotal
+	if total < 1 {
+		t.Errorf("Stats().AbandonedTotal = %d, want at least 1", total)
+	}
+	unblock()
+	eventually(t, "the abandoned handler to return", func() bool { return f.c.Stats().Abandoned == 0 })
+	if n := f.c.Stats().AbandonedTotal; n != total {
+		t.Errorf("Stats().AbandonedTotal = %d after the handler returned, want %d still", n, total)
+	}
 }
 
-// C4: Close called from the state handler returns.
+// C4: Close called from the state handler does not wait for the handler:
+// it returns well within report.StopWait.
 func TestCloseFromStateHandler(t *testing.T) {
+	d, _ := closeFromStateHandler(t, false)
+	prompt(t, d)
+}
+
+// C4, indirect: Close from a goroutine that the state handler started and
+// waits for is not recognised as the handler's own call. That miss falls
+// back to the bounded wait: Close returns after report.StopWait, having
+// abandoned the handler, counted.
+func TestCloseFromGoroutineOfStateHandler(t *testing.T) {
+	d, abandoned := closeFromStateHandler(t, true)
+	bounded(t, d)
+	if abandoned != 1 {
+		t.Errorf("Stats().Abandoned = %d after Close, want 1", abandoned)
+	}
+}
+
+// closeFromStateHandler has the state handler close the Conn when it
+// reconnects, itself or (indirect) from a goroutine it starts and waits
+// for. It returns how long Close took and Stats().Abandoned right after.
+func closeFromStateHandler(t *testing.T, indirect bool) (time.Duration, int) {
+	type closed struct {
+		took      time.Duration
+		abandoned int
+	}
 	var conn atomic.Pointer[tunnel.Conn]
-	closed := make(chan struct{})
+	out := make(chan closed, 1)
+	closeConn := func() {
+		c := conn.Load()
+		d := closeTook(func() { _ = c.Close() })
+		out <- closed{d, settled(func() int { return c.Stats().Abandoned })}
+	}
 	p := fakeknx.Listen(t)
 	type res struct {
 		c   *tunnel.Conn
@@ -117,10 +154,16 @@ func TestCloseFromStateHandler(t *testing.T) {
 	go func() {
 		c, err := tunnel.Dial(t.Context(), p.String(), tunnel.WithConnectTimeout(wait), tunnel.WithReconnect(time.Hour, time.Hour),
 			tunnel.WithStateHandler(func(s knx.State, _ error) {
-				if s == knx.StateReconnecting {
-					conn.Load().Close()
-					close(closed)
+				if s != knx.StateReconnecting {
+					return
 				}
+				if !indirect {
+					closeConn()
+					return
+				}
+				done := make(chan struct{})
+				go func() { closeConn(); close(done) }()
+				<-done
 			}))
 		rc <- res{c, err}
 	}()
@@ -136,10 +179,31 @@ func TestCloseFromStateHandler(t *testing.T) {
 	}
 	conn.Store(r.c)
 	p.Send(ctrl, &knxnetip.DisconnectRequest{Channel: 7, Control: p.HPAI()})
-	select {
-	case <-closed:
-	case <-time.After(3 * time.Second):
-		t.Fatal("Close from the state handler did not return")
+	c := recv(t, out, "Close from the state handler to return")
+	return c.took, c.abandoned
+}
+
+// closeTook runs Close and returns how long it took.
+func closeTook(close func()) time.Duration {
+	start := time.Now()
+	close()
+	return time.Since(start)
+}
+
+// prompt fails unless d is well within report.StopWait.
+func prompt(t *testing.T, d time.Duration) {
+	t.Helper()
+	if d >= report.StopWait/2 {
+		t.Errorf("Close from the callback took %v, want well under %v", d, report.StopWait)
+	}
+}
+
+// bounded fails unless d is report.StopWait or a little more: Close
+// waited for the blocked callback, and no longer.
+func bounded(t *testing.T, d time.Duration) {
+	t.Helper()
+	if d < report.StopWait-50*time.Millisecond || d > 3*time.Second {
+		t.Errorf("Close took %v, want about %v", d, report.StopWait)
 	}
 }
 
@@ -173,13 +237,7 @@ func TestCloseAbandonsLogger(t *testing.T) {
 	case <-time.After(wait):
 		t.Fatal("no warning")
 	}
-	done := make(chan struct{})
-	go func() { f.c.Close(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("Close did not return while the logger blocks")
-	}
+	bounded(t, closeTook(func() { _ = f.c.Close() }))
 	if n := settled(func() int { return f.c.Stats().Abandoned }); n != 1 {
 		t.Errorf("Stats().Abandoned = %d, want 1", n)
 	}

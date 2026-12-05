@@ -74,7 +74,7 @@ func (d *Device) OnChange(f func(Event))
 
 OnChange sets the handler called, synchronously, after a telegram changed a group object. It must not block.
 
-The handler runs on the goroutine that calls Handle and may call the device's methods. In a server (server.Server.AddDevice) the server calls Handle as it calls its taps (server.Server.Subscribe): the handler may call the server's methods, Close included; Close waits for a handler in progress at most one second, then abandons it and distributes none of the device's answers to it. A handler that does not return normally is stopped there and logged by the server at error level with its stack; the device then sends no answer to that telegram.
+The handler runs on the goroutine that calls Handle and may call the device's methods. In a server (server.Server.AddDevice) the server calls Handle as it calls its taps (server.Server.Subscribe): the handler may call the server's methods, Close included; Close waits for a handler in progress at most one second (not for the handler that called it), then abandons it and distributes none of the device's answers to it. A handler that does not return normally is stopped there and logged by the server at error level with its stack; the device then sends no answer to that telegram.
 
 #### func (Device) Transmit
 

@@ -63,6 +63,10 @@ func closeAbandons(t *testing.T, c *client.Client, l *stuckLink) {
 	if n := settled(func() int { return c.Stats().Abandoned }); n != 1 {
 		t.Errorf("Stats().Abandoned = %d, want 1", n)
 	}
+	total := c.Stats().AbandonedTotal
+	if total < 1 {
+		t.Errorf("Stats().AbandonedTotal = %d, want at least 1", total)
+	}
 	close(l.release)
 	deadline := time.Now().Add(wait)
 	for c.Stats().Abandoned != 0 {
@@ -70,6 +74,9 @@ func closeAbandons(t *testing.T, c *client.Client, l *stuckLink) {
 			t.Fatal("the abandoned call is still counted after it returned")
 		}
 		time.Sleep(time.Millisecond)
+	}
+	if n := c.Stats().AbandonedTotal; n != total {
+		t.Errorf("Stats().AbandonedTotal = %d after the call returned, want %d still", n, total)
 	}
 }
 

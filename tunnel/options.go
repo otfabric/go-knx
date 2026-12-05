@@ -308,7 +308,10 @@ func WithReconnect(min, max time.Duration) Option {
 // (Conn.Stats; Conn.State has the current state). Close waits for the
 // changes made before it, the final StateClosed included, at most one
 // second, then abandons f (counted in Conn.Stats). f may call the Conn's
-// methods; Close from f returns after that second. An f that does not
+// methods; Close called on a goroutine the library runs application code
+// on (f, or a callback of another Conn, client or server) does not wait
+// for f in progress: it abandons it, drops the changes queued, both
+// counted, and returns promptly. An f that does not
 // return normally (a panic, runtime.Goexit) is stopped there and logged
 // at error level with its stack; the Conn goes on as if it had returned.
 func WithStateHandler(f func(knx.State, error)) Option {

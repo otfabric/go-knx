@@ -155,7 +155,8 @@ have none:
   and the events after a blocked event hook likewise, past their queues.
   No protocol goroutine waits. `Close` abandons a blocked callback after
   one second: the library cannot end it, and it runs on until it
-  returns (`Stats().Abandoned`). discovery calls the logger on the
+  returns (`Stats().Abandoned` while it runs, `Stats().AbandonedTotal`
+  for good). discovery calls the logger on the
   goroutine of `Search` or `Describe`.
 - **A source is a network address.** The server's shares of its connect
   decisions and telegram lanes count by source (an IPv4 address, or an

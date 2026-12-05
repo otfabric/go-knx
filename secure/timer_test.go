@@ -498,5 +498,8 @@ func TestRoutingTimerStopAbandonsNotify(t *testing.T) {
 		if n := r.Abandoned(); n != 0 {
 			t.Errorf("Abandoned() = %d after the send returned, want 0", n)
 		}
+		if n := r.AbandonedTotal(); n != 1 {
+			t.Errorf("AbandonedTotal() = %d after the send returned, want 1 still", n)
+		}
 	})
 }

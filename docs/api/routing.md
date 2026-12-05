@@ -253,6 +253,10 @@ type Stats struct {
 	// Abandoned counts the calls of the logger or the metrics that Close
 	// stopped waiting for and that have not returned yet.
 	Abandoned int
+	// AbandonedTotal counts the calls that Close stopped waiting for,
+	// returned or not: unlike Abandoned, a gauge that falls as the calls
+	// return, it never falls.
+	AbandonedTotal uint64
 }
 ```
 

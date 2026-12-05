@@ -282,8 +282,9 @@ func (s *Server) AddDevice(d *device.Device) {
 // janitor; over TCP the connection's goroutine; for the server's own
 // telegrams a goroutine of the server's own; or the caller of Send,
 // GroupWrite or Transmit. It may call the server's methods, the
-// returned function and Close included. Close waits for an f in progress
-// at most one second, then abandons it (counted in Stats). Several goroutines may
+// returned function and Close included: Close waits for an f in progress
+// at most one second, then abandons it (counted in Stats), and does not
+// wait for the f that called it (Close). Several goroutines may
 // call f at the same time. An f that does not return normally (a panic,
 // runtime.Goexit) is stopped there and logged at error level with its
 // stack; the telegram is distributed as if f had returned.
@@ -565,8 +566,17 @@ func (s *Server) Connections() []Connection {
 }
 
 // Close disconnects every client, stops the goroutines and closes the
-// sockets.
+// sockets. It waits for the application's code in progress (taps, device
+// handlers, decisions, the event hook) at most report.StopWait (1 s),
+// then abandons it, counted in Stats. Called on a goroutine the library
+// runs application code on (a tap, a handler, a decision or the event
+// hook of this server, or a callback of another server, client or Conn),
+// it does not wait for the calls in progress of those kinds: it abandons
+// them at once, counted in Stats, and returns promptly.
 func (s *Server) Close() error {
+	// Called from a call of the application's code that the server waits
+	// for, Close must not wait for it.
+	self := guard.OnCallbackGoroutine()
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -595,6 +605,13 @@ func (s *Server) Close() error {
 	// return; then it is abandoned.
 	deadline := time.Now().Add(report.StopWait)
 	grace := time.AfterFunc(report.StopWait, s.abandonCalls)
+	if self && s.calls.Running() > 0 {
+		s.abandonCalls()
+	}
+	events := deadline
+	if self && s.events.Running() > 0 {
+		events = time.Now()
+	}
 	if ln != nil {
 		_ = ln.Close()
 	}
@@ -616,7 +633,7 @@ func (s *Server) Close() error {
 	// The events and reports of the server's goroutines are made before
 	// Close returns, within the same deadline; past it Close abandons
 	// them, counted (Stats).
-	s.stopReporting(deadline)
+	s.stopReporting(events, deadline)
 	return nil
 }
 

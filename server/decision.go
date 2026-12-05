@@ -304,7 +304,7 @@ type Event struct {
 // the context of the decisions that run and waits for them at most one
 // second; a decision that has not returned by then is abandoned (counted
 // in Server.Stats) and refuses (ErrDecisionEnded). A decision that calls
-// Close refuses, and Close returns after that second.
+// Close refuses, and Close does not wait for it (Server.Close).
 func WithConnectAuthorizer(a ConnectAuthorizer) Option {
 	return func(o *options) error { o.connectAuth = a; return nil }
 }
@@ -366,7 +366,7 @@ func WithTelegramAuthorizer(a TelegramAuthorizer) Option {
 // that established the fact. f gets a copy: what it changes changes
 // nothing. An f that does not return normally is stopped there and logged
 // at error level, and the server goes on as if it had returned. f may call
-// Close; it returns after that second.
+// Close, which then does not wait for f (Server.Close).
 func WithEvents(f func(Event)) Option {
 	return func(o *options) error { o.events = f; return nil }
 }

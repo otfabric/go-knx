@@ -5,6 +5,106 @@ it computes the version, tags it and publishes this file's section of
 that version as the release notes. Add the section, headed exactly
 `## vX.Y.Z` and closed by a line `---`, before running it.
 
+## v0.20.0
+
+**Date:** 2026-12-05
+**Previous release:** v0.19.0
+
+## Summary
+
+`Close` called from a callback does not wait for that callback. In
+v0.19.0 it waited for itself until the one-second bound
+(`report.StopWait`) ran out, then abandoned the callback; now it
+recognises the goroutine the library runs the callback on and returns
+promptly. `Stats().AbandonedTotal` counts every call `Close` abandoned,
+also after it returned. No dependency changes.
+
+## Changes
+
+### Changed
+
+- **`Close` called from a callback returns promptly.**
+  `client.Client.Close` from an `OnTelegram` callback, `server.Server.Close`
+  from the event hook, a tap (`Subscribe`), a device's `OnChange` handler
+  or a decision point, and `tunnel.Conn.Close` from the state handler do
+  not wait for the calls of that kind in progress: they are abandoned at
+  once and counted (`Stats().Abandoned` until they return), what was
+  queued for them is dropped and counted, and `Close` returns. Called
+  from any other goroutine, `Close` still waits up to one second.
+  Recognised by the stack of the calling goroutine
+  (`guard.OnCallbackGoroutine`), not by goroutine identifiers. Not
+  recognised: a goroutine the callback starts and waits for, and a
+  logger or metrics method that calls `Close`; a miss falls back to the
+  bounded wait of v0.19.0 (the second, then abandoned and counted),
+  never to an unbounded one. The goroutine is recognised by its stack, not by
+  instance: `Close` of one instance called from a callback of another
+  abandons the first instance's calls in progress the same way, counted.
+  Who notices: a callback that calls `Close` and expected it to take a
+  second.
+
+### Added
+
+- `AbandonedTotal` in `server.Stats`, `client.Stats`, `tunnel.Stats` and
+  `routing.Stats`, and `secure.RoutingTimer.AbandonedTotal`: how many
+  calls of application code `Close` (`Stop`) stopped waiting for, returned
+  or not. It never falls; `Abandoned` stays the gauge of those that have
+  not returned yet.
+
+### Correction to v0.19.0
+
+- The v0.19.0 notes advise to monitor `Stats().Abandoned` after `Close`.
+  `Abandoned` is a gauge: a call that returns soon after `Close` is no
+  longer in it. `Stats().AbandonedTotal` (above) counts every abandoned
+  call.
+
+### Tests
+
+- Changed: client `TestCloseFromOnTelegram`, server
+  `TestCloseFromEventHook`, `TestCloseFromTap`, tunnel
+  `TestCloseFromStateHandler` require `Close` to return within half of
+  `report.StopWait` (each fails on v0.19.0); the abandonment tests
+  require it to take at least `report.StopWait` and at most 3 s.
+- New: client `TestCloseFromGoroutineOfOnTelegram`, server
+  `TestCloseFromGoroutineOfTap`, tunnel
+  `TestCloseFromGoroutineOfStateHandler` (a goroutine started by the
+  callback is not recognised: bounded, and the callback counted as
+  abandoned), server
+  `TestCloseFromAnotherServersTap` (`Close` of one server from a tap of
+  another returns promptly, counts the first server's tap in progress as
+  abandoned, and nothing of the first server is called after it),
+  `TestCloseWaitsForTap` (`Close` from an unrelated goroutine waits the
+  second for a blocked tap and abandons it), `internal/guard`
+  `TestOnCallbackGoroutine`, `TestCallsRunning`, `TestCallbackNotInlined`
+  (fails if the `//go:noinline` directive of the trampoline the
+  recognition looks for is removed).
+- New: client `TestLinkAbandonedCount` (a link call abandoned in
+  progress or started after the abandonment is counted once).
+- Changed: the abandonment tests (server `TestCloseWaitsForTap`,
+  `TestCloseFromAnotherServersTap`; client `TestCloseAbandonsOnTelegram`,
+  `TestCloseAbandonsLink*`; tunnel `TestCloseAbandonsStateHandler`;
+  routing `TestCloseAbandonsMetrics`; secure
+  `TestRoutingTimerStopAbandonsNotify`; `internal/report`
+  `TestReporterStopAbandons`; `internal/guard` `TestCallsRunning`) check
+  that `Abandoned` falls to 0 once the call returned and
+  `AbandonedTotal` keeps its value.
+
+### Documentation
+
+- `client.Client.Close`, `client.Client.OnTelegram`,
+  `server.Server.Close`, `server.Server.Subscribe`, `server.WithEvents`,
+  the decision points, `tunnel.WithStateHandler`,
+  `device.Device.OnChange`; OBSERVABILITY.md, TESTING.md (C4, C11, L10),
+  ARCHITECTURE.md, API.md, docs/api.
+
+## Verification
+
+- `make check`.
+- `go test -race -count=3 ./...`.
+- gorelease against v0.19.0: compatible changes only (the additions
+  above); suggested version v0.20.0.
+
+---
+
 ## v0.19.0
 
 **Date:** 2026-12-05
