@@ -7,7 +7,7 @@ that version as the release notes. Add the section, headed exactly
 
 ## v0.19.0
 
-**Date:** 2026-12-04
+**Date:** 2026-12-05
 **Previous release:** v0.18.0
 
 ## Summary
@@ -21,7 +21,7 @@ the server's event hook on a goroutine of their own behind a bounded
 queue that counts its drops and tells the next call how many it missed.
 `Close` waits for the application's code at most one second, then
 abandons it and counts it (`Stats()`). `mgmt.Responder` calls its
-`Properties` with no lock held. Four advisories are closed (Security).
+`Properties` with no lock held.
 A minor release of a v0 module: callbacks change goroutine and timing,
 and `Close` no longer waits without a bound (Breaking). No dependency
 changes; the policy pin stays at 1.7 until the adoption PR.
@@ -32,23 +32,6 @@ tunnel, the routing link, the client), KNX-4, KNX-5, KNX-6. The C1–C12
 rows of the callback isolation matrix are in TESTING.md.
 
 ## Changes
-
-### Security
-
-- [GHSA-f8xx-4jw7-5f3f](https://github.com/otfabric/go-knx/security/advisories/GHSA-f8xx-4jw7-5f3f):
-  the readers of `tunnel.Conn` and `routing.Conn` hand their logger and
-  metrics calls to a reporter; a method that blocks or calls
-  `runtime.Goexit` does not hold or end the reader.
-- [GHSA-52h5-hrrw-p7mq](https://github.com/otfabric/go-knx/security/advisories/GHSA-52h5-hrrw-p7mq):
-  the server's janitor runs no taps or device handlers; the telegrams it
-  repeats are distributed on a lane of the server's own.
-- [GHSA-mpr2-jrhx-54wh](https://github.com/otfabric/go-knx/security/advisories/GHSA-mpr2-jrhx-54wh):
-  the server's events have a queue of their own, apart from the log
-  entries and metrics calls; an event that is dropped is counted and
-  announced by the next one (`Event.LostBefore`).
-- [GHSA-jmcp-vqf8-fgwg](https://github.com/otfabric/go-knx/security/advisories/GHSA-jmcp-vqf8-fgwg):
-  `mgmt.Responder` calls `Properties` and the `Describer` with no lock
-  held; the requests of others and `Repeat` do not wait for them.
 
 ### Breaking
 
@@ -146,6 +129,16 @@ Migration:
 
 ### Fixed
 
+- The readers of `tunnel.Conn` and `routing.Conn` hand their logger and
+  metrics calls to a reporter; a method that blocks or calls
+  `runtime.Goexit` does not hold or end the reader.
+- The server's janitor runs no taps or device handlers; the telegrams it
+  repeats are distributed on a lane of the server's own.
+- The server's events have a queue of their own, apart from the log
+  entries and metrics calls; an event that is dropped is counted and
+  announced by the next one (`Event.LostBefore`).
+- `mgmt.Responder` calls `Properties` and the `Describer` with no lock
+  held; the requests of others and `Repeat` do not wait for them.
 - A tunnel's metrics method that blocks no longer holds the send turn:
   the retransmission and every `Send` go on.
 - A logger or state handler that blocks no longer holds the tunnel's
