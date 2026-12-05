@@ -159,7 +159,7 @@ captures-extended: captures-verify captures-fetch ## Compare every TP1 frame wit
 captures-generate: ## Rewrite the derived fields of manifest.json and SHA256SUMS (needs tshark; CSV counts from the cache)
 	@KNX_CAPTURE_GENERATE=1 go test -count=1 -run '^TestGenerate$$' ./internal/capture/
 
-check: fmt-check lint lint-ci vet vuln captures-verify generate-check test coverage-check coverage-pkg-check examples cross docs-check ## Everything CI checks except the interop job
+check: fmt-check lint lint-ci vet vuln captures-verify coverpkg-check generate-check test coverage-check coverage-pkg-check examples cross docs-check ## Everything CI checks except the interop job
 
 # The datapoint table generated from the KNX master data (dpt/masterdata_gen.go).
 # dpt/masterdata.lock pins the XML (URL, schema, version, SHA-256); it is

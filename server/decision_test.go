@@ -605,9 +605,8 @@ func TestCloseConnection(t *testing.T) {
 	if d := ev.wait(t, server.EventDisconnected); d.Conn != e.Conn || d.Reason != server.ReasonCloseConnection || d.Err != nil {
 		t.Fatalf("event %+v", d)
 	}
-	if got := m.get(func(m *metrics) int { return len(m.disconnects) }); got != 1 {
-		t.Fatalf("%d OnDisconnect", got)
-	}
+	// The metrics are called on the reporter, apart from the events: wait for them.
+	eventually(t, "OnDisconnect", func() bool { return m.get(func(m *metrics) int { return len(m.disconnects) }) == 1 })
 	for _, id := range []uint64{e.Conn, 0, 12345} {
 		if err := s.CloseConnection(id); !errors.Is(err, knx.ErrClosed) {
 			t.Errorf("CloseConnection(%d) = %v, want knx.ErrClosed", id, err)

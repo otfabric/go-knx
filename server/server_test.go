@@ -294,6 +294,8 @@ func TestHeartbeatTimeout(t *testing.T) {
 	if n := len(s.Connections()); n != 0 {
 		t.Fatalf("%d connections", n)
 	}
+	// The metrics are called on the reporter, after the frames: wait.
+	eventually(t, "OnDisconnect", func() bool { return m.get(func(m *metrics) int { return len(m.disconnects) }) == 1 })
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if len(m.disconnects) != 1 || !errors.Is(m.disconnects[0], knx.ErrConnectionLost) {
@@ -335,6 +337,8 @@ func TestClientNotAcking(t *testing.T) {
 	if len(s.Connections()) != 0 {
 		t.Fatal("connection kept")
 	}
+	// The metrics are called on the reporter, after the frames: wait.
+	eventually(t, "OnDisconnect", func() bool { return m.get(func(m *metrics) int { return len(m.disconnects) }) == 1 })
 	if n := m.get(func(m *metrics) int { return m.retransmits }); n != 1 {
 		t.Fatalf("retransmits %d", n)
 	}

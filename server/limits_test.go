@@ -136,9 +136,8 @@ func TestSecureSessionUDPSpoofedRequests(t *testing.T) {
 	if err := secureDial(t, s, true); err != nil {
 		t.Fatalf("secure dial with the sessions taken: %v", err)
 	}
-	if n := m.get(func(m *metrics) int { return m.dropped["session_replaced"] }); n < 1 {
-		t.Errorf("session_replaced = %d", n)
-	}
+	// The metrics are called on the reporter, after the frames: wait.
+	eventually(t, "session_replaced", func() bool { return m.get(func(m *metrics) int { return m.dropped["session_replaced"] }) >= 1 })
 }
 
 // TestSecureSessionUDPUnauthenticatedKeepAlive: keep-alives do not keep a
@@ -289,9 +288,8 @@ func TestSecureTCPUnauthenticated(t *testing.T) {
 	if err := secureDial(t, s, false); err != nil {
 		t.Fatalf("secure TCP dial with the connections taken: %v", err)
 	}
-	if n := m.get(func(m *metrics) int { return m.dropped["session_replaced"] }); n < 1 {
-		t.Errorf("session_replaced = %d", n)
-	}
+	// The metrics are called on the reporter, after the frames: wait.
+	eventually(t, "session_replaced", func() bool { return m.get(func(m *metrics) int { return m.dropped["session_replaced"] }) >= 1 })
 	// The last one keeps sending; it still ends at the deadline.
 	last := conns[5]
 	for time.Since(opened) < 2*time.Second {

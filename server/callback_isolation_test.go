@@ -208,11 +208,11 @@ func (l *slowLogger) Debugf(string, ...any) {
 // logger's queue while the logger is slow do not take the place of an
 // event after them.
 func TestEventsQueueApartFromLogEntries(t *testing.T) {
-	t.Run("few log entries", func(t *testing.T) { eventAfterLogEntries(t, 0) })
-	t.Run("full log queue", func(t *testing.T) { eventAfterLogEntries(t, 2000) })
+	t.Run("few log entries", func(t *testing.T) { eventAfterLogEntries(t, false) })
+	t.Run("full log queue", func(t *testing.T) { eventAfterLogEntries(t, true) })
 }
 
-func eventAfterLogEntries(t *testing.T, n int) {
+func eventAfterLogEntries(t *testing.T, full bool) {
 	l := &slowLogger{Logger: knx.NopLogger(), entered: make(chan struct{}, 1), release: make(chan struct{})}
 	ev := newEvents()
 	s, _ := start(t, server.WithLogger(l), server.WithEvents(ev.hook))
@@ -226,8 +226,8 @@ func eventAfterLogEntries(t *testing.T, n int) {
 	l.armed.Store(true)
 	p.SendRaw(addrOf(s), []byte{1, 2, 3})
 	recv(t, l.entered, "the logger")
-	for range n {
-		p.SendRaw(addrOf(s), []byte{1, 2, 3})
+	if full {
+		fillReporter(t, s, p)
 	}
 	// A CONNECT_REQUEST with TCP HPAIs over UDP is refused: the answer
 	// comes after the datagrams before it were read.
@@ -246,6 +246,27 @@ func eventAfterLogEntries(t *testing.T, n int) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+}
+
+// fillReporter sends undecodable datagrams until the reporter, its
+// logger blocked, drops calls. It sends them in batches, each followed by
+// a DESCRIPTION_REQUEST whose answer says the server read the batch: the
+// datagrams never pile up in the socket's receive buffer, where the
+// kernel would drop the ones after them.
+func fillReporter(t *testing.T, s *server.Server, p *fakeknx.Peer) {
+	t.Helper()
+	const batch, most = 64, 64
+	for range most {
+		for range batch {
+			p.SendRaw(addrOf(s), []byte{1, 2, 3})
+		}
+		p.Send(addrOf(s), &knxnetip.DescriptionRequest{Control: p.HPAI()})
+		fakeknx.Expect[*knxnetip.DescriptionResponse](p, wait)
+		if s.Stats().ReportsDropped > 0 {
+			return
+		}
+	}
+	t.Fatalf("the reporter dropped nothing after %d datagrams", batch*most)
 }
 
 // tmetrics blocks (or calls Goexit) in OnDecodeError while armed.
