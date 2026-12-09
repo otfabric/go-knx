@@ -321,3 +321,95 @@ func TestConcurrentHandle(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestDeviceRemove(t *testing.T) {
+	d := device.New("dev", devAddr)
+	a := mustObject(t, "a", "9.001", "CRW", "1/2/3")
+	b := mustObject(t, "b", "9.001", "CRW", "1/2/4")
+	_ = a.Set(20.0)
+	_ = b.Set(30.0)
+	d.Add(a, b)
+	if d.Remove(a, mustObject(t, "x", "1.001", "C", "1/2/5")) != d {
+		t.Fatal("Remove does not chain")
+	}
+	if objs := d.Objects(); len(objs) != 1 || objs[0] != b {
+		t.Fatalf("objects %v", objs)
+	}
+	if _, ok := d.Object("a"); ok {
+		t.Fatal("Object(a) after Remove")
+	}
+	// A removed object answers no read and takes no write.
+	if out := d.Handle(frame(t, other, ga, apdu.GroupValueRead())); out != nil {
+		t.Fatalf("answer from a removed object: %v", out)
+	}
+	raw, _ := a.Type.Encode(5.0)
+	w, err := apdu.GroupValueWrite(apdu.GroupValue{Data: raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Handle(frame(t, other, ga, w))
+	if v, _, _ := a.Value(); v != 20.0 {
+		t.Fatalf("a removed object took a write: %v", v)
+	}
+	// The other object still answers, and one added again goes on with its value.
+	if out := d.Handle(frame(t, other, ga2, apdu.GroupValueRead())); len(out) != 1 {
+		t.Fatalf("%d answers from the kept object", len(out))
+	}
+	d.Add(a)
+	out := d.Handle(frame(t, other, ga, apdu.GroupValueRead()))
+	if len(out) != 1 {
+		t.Fatalf("%d answers after Add", len(out))
+	}
+	_, gv, _ := apdu.ParseGroupValue(out[0].TPDU)
+	if got, _ := a.Type.Decode(gv.Data); got != 20.0 {
+		t.Fatalf("value after Add %v", got)
+	}
+	d.Remove()
+	if len(d.Objects()) != 2 {
+		t.Fatal("Remove of nothing removed something")
+	}
+}
+
+// Remove and Add race with Handle, Transmit and Objects without a data
+// race (go test -race); once the last Remove has returned, a read is not
+// answered.
+func TestConcurrentRemove(t *testing.T) {
+	d := device.New("dev", devAddr)
+	objs := make([]*device.GroupObject, 4)
+	for i := range objs {
+		objs[i] = mustObject(t, "o", "5.001", "CRW", "1/2/3")
+		_ = objs[i].Set(50.0)
+	}
+	d.Add(objs...)
+	d.OnChange(func(device.Event) {})
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			o := objs[i%len(objs)]
+			for j := range 100 {
+				switch j % 4 {
+				case 0:
+					d.Remove(o)
+				case 1:
+					d.Add(o)
+				case 2:
+					d.Handle(frame(t, other, ga, write(t, apdu.GroupValue{Data: []byte{byte(j)}})))
+				default:
+					d.Handle(frame(t, other, ga, apdu.GroupValueRead()))
+					_, _ = d.Transmit(o, float64(j%100))
+					d.Objects()
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	d.Remove(objs...)
+	if n := len(d.Objects()); n != 0 {
+		t.Fatalf("%d objects after removing all", n)
+	}
+	if out := d.Handle(frame(t, other, ga, apdu.GroupValueRead())); out != nil {
+		t.Fatalf("answer after removing all: %v", out)
+	}
+}

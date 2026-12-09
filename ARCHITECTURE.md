@@ -46,7 +46,10 @@
   (`Property`, `Description`); `mgmt.PDT` gives the element size of a
   property datatype, which a tool needs before it reads a table property.
 - **Server** (`server`, `device`) is the other side: a KNXnet/IP server
-  with a virtual network behind it.
+  with a virtual network behind it. A device's group objects can be added
+  and removed while the server runs (`Device.Add`, `Device.Remove`), so an
+  application changes what a device serves without restarting the server
+  and dropping its clients.
 - **Security** (`secure`, `datasecure`, `keyring`) is layered in, not
   bolted on: `secure` holds the KNX IP Secure primitives (key
   derivation, CCM, session handshake MACs, SECURE_WRAPPER, the routing

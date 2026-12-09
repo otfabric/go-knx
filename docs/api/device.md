@@ -76,6 +76,14 @@ OnChange sets the handler called, synchronously, after a telegram changed a grou
 
 The handler runs on the goroutine that calls Handle and may call the device's methods. In a server (server.Server.AddDevice) the server calls Handle as it calls its taps (server.Server.Subscribe): the handler may call the server's methods, Close included; Close waits for a handler in progress at most one second (not for the handler that called it), then abandons it and distributes none of the device's answers to it. A handler that does not return normally is stopped there and logged by the server at error level with its stack; the device then sends no answer to that telegram.
 
+#### func (Device) Remove
+
+```go
+func (d *Device) Remove(objs ...*GroupObject) *Device
+```
+
+Remove removes group objects, each by identity; an object the device does not have is ignored. A telegram handled after Remove returns no longer reaches them: they answer no read and take no write. The objects keep their values, so one removed and added again (or added to another device) goes on with the value it had. Transmit does not look at the device's objects: it still sends for an object it is given.
+
 #### func (Device) Transmit
 
 ```go
