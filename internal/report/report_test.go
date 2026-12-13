@@ -26,6 +26,11 @@ type recorder struct {
 	block   chan struct{}
 	entered chan struct{}
 	at      []net.Addr // the addresses of OnDropped
+	// blockRecv, while set, holds OnFrameReceived (an ordinary metric)
+	// and blockDecode OnDecodeError (a security one) until it is closed;
+	// each signals recvIn or decodeIn when it is held.
+	blockRecv, recvIn     chan struct{}
+	blockDecode, decodeIn chan struct{}
 }
 
 func (r *recorder) add(s string) {
@@ -56,12 +61,31 @@ func (r *recorder) Errorf(f string, a ...any) {
 	r.add("E " + strings.SplitN(fmt.Sprintf(f, a...), "\n", 2)[0])
 }
 
-func (r *recorder) OnConnect(net.Addr, uint8)             { r.add("connect") }
-func (r *recorder) OnDisconnect(net.Addr, uint8, error)   { r.add("disconnect") }
-func (r *recorder) OnFrameSent(net.Addr, uint16, int)     { r.add("sent") }
-func (r *recorder) OnFrameReceived(net.Addr, uint16, int) { r.add("received") }
-func (r *recorder) OnDecodeError(net.Addr, error)         { r.add("decode") }
-func (r *recorder) OnRetransmit(net.Addr, uint8)          { r.add("retransmit") }
+func (r *recorder) OnConnect(net.Addr, uint8)           { r.add("connect") }
+func (r *recorder) OnDisconnect(net.Addr, uint8, error) { r.add("disconnect") }
+func (r *recorder) OnFrameSent(net.Addr, uint16, int)   { r.add("sent") }
+func (r *recorder) OnFrameReceived(net.Addr, uint16, int) {
+	if r.blockRecv != nil {
+		select {
+		case r.recvIn <- struct{}{}:
+		default:
+		}
+		<-r.blockRecv
+	}
+	r.add("received")
+}
+
+func (r *recorder) OnDecodeError(net.Addr, error) {
+	if r.blockDecode != nil {
+		select {
+		case r.decodeIn <- struct{}{}:
+		default:
+		}
+		<-r.blockDecode
+	}
+	r.add("decode")
+}
+func (r *recorder) OnRetransmit(net.Addr, uint8) { r.add("retransmit") }
 func (r *recorder) OnDropped(a net.Addr, reason string) {
 	r.mu.Lock()
 	r.at = append(r.at, a)
@@ -85,6 +109,25 @@ func all(l knx.Logger, m knx.Metrics) {
 
 var want = []string{"D d1", "I i", "W w", "E e", "connect", "disconnect", "sent", "received", "decode", "retransmit", "dropped r"}
 
+// The calls of all on each lane, in order.
+var (
+	wantOrdinary = []string{"D d1", "I i", "W w", "E e", "sent", "received", "retransmit"}
+	wantSecurity = []string{"connect", "disconnect", "decode", "dropped r"}
+)
+
+// split returns the calls of the ordinary and of the security lane.
+func split(calls []string) (ord, sec []string) {
+	for _, c := range calls {
+		switch {
+		case c == "connect" || c == "disconnect" || c == "decode" || strings.HasPrefix(c, "dropped"):
+			sec = append(sec, c)
+		default:
+			ord = append(ord, c)
+		}
+	}
+	return ord, sec
+}
+
 func eventually(t *testing.T, what string, f func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(wait)
@@ -96,9 +139,9 @@ func eventually(t *testing.T, what string, f func() bool) {
 	}
 }
 
-// TestReporter: between Start and Stop every call is made on the
-// reporter, in order, and idle runs when the queue is empty; before Start
-// and after Stop the calls are made directly.
+// TestReporter: between Start and Stop every call is made on its lane,
+// each lane's in order, and idle runs when the ordinary queue is empty;
+// before Start and after Stop the calls are made directly, in order.
 func TestReporter(t *testing.T) {
 	rec := &recorder{}
 	idle := make(chan struct{}, 64)
@@ -116,8 +159,9 @@ func TestReporter(t *testing.T) {
 		t.Fatal("Flush on a running reporter")
 	}
 	r.Stop(time.Now().Add(wait))
-	if got := rec.got(); fmt.Sprint(got) != fmt.Sprint(want) {
-		t.Fatalf("on the reporter: %v", got)
+	ord, sec := split(rec.got())
+	if fmt.Sprint(ord) != fmt.Sprint(wantOrdinary) || fmt.Sprint(sec) != fmt.Sprint(wantSecurity) {
+		t.Fatalf("on the reporter: ordinary %v, security %v", ord, sec)
 	}
 	if len(idle) == 0 {
 		t.Fatal("idle not called")
@@ -241,12 +285,13 @@ func (panicLog) Debugf(string, ...any) { panic("the library") }
 // TestReporterDoesNotContainALibraryPanic: a panic that is not the
 // application's is not recovered by the reporter.
 func TestReporterDoesNotContainALibraryPanic(t *testing.T) {
-	r := &Reporter{log: panicLog{knx.NopLogger()}, met: knx.NopMetrics{}, q: make(chan entry, 1), done: make(chan struct{}), stop: make(chan struct{})}
-	r.q <- entry{op: opDebugf, format: "x"}
+	r := &Reporter{log: panicLog{knx.NopLogger()}, met: knx.NopMetrics{}}
+	l := &lane{r: r, flush: func() {}, q: make(chan entry, 1), done: make(chan struct{}), stop: make(chan struct{})}
+	l.q <- entry{op: opDebugf, format: "x"}
 	got := make(chan any, 1)
 	go func() {
 		defer func() { got <- recover() }()
-		r.run()
+		l.run()
 	}()
 	select {
 	case p := <-got:
@@ -256,4 +301,147 @@ func TestReporterDoesNotContainALibraryPanic(t *testing.T) {
 	case <-time.After(wait):
 		t.Fatal("the reporter did not end")
 	}
+}
+
+// TestReporterNopMetrics: without metrics there is no security lane: no
+// goroutine of its own, nothing counted for it.
+func TestReporterNopMetrics(t *testing.T) {
+	r := New("x: ", &recorder{}, knx.NopMetrics{}, nil, nil)
+	if r.sec != nil || len(r.lanes()) != 1 {
+		t.Fatal("a security lane without metrics")
+	}
+	r.Start()
+	r.Logger().Infof("i")
+	r.Stop(time.Now().Add(wait))
+	if r.SecurityDropped() != 0 {
+		t.Fatal("security drops without metrics")
+	}
+}
+
+// OBS-R03: ordinary traffic does not take the security lane's capacity.
+// With the logger and then an ordinary metric blocked and the ordinary
+// queue overflowing, the security facts are still delivered, and only
+// the ordinary counter moves.
+func TestReporterSecurityApartFromOrdinary(t *testing.T) {
+	t.Run("blocked logger", func(t *testing.T) {
+		rec := &recorder{block: make(chan struct{}), entered: make(chan struct{}, 1)}
+		r := New("x: ", rec, rec, nil, nil)
+		r.Start()
+		r.Logger().Debugf("block")
+		<-rec.entered
+		securityPastOrdinary(t, r, rec, func() {
+			for range Queue + 5 {
+				r.Logger().Infof("i")
+			}
+		}, func() { close(rec.block) })
+	})
+	t.Run("blocked ordinary metric", func(t *testing.T) {
+		rec := &recorder{blockRecv: make(chan struct{}), recvIn: make(chan struct{}, 1)}
+		r := New("x: ", rec, rec, nil, nil)
+		r.Start()
+		r.Metrics().OnFrameReceived(nil, 1, 1)
+		<-rec.recvIn
+		securityPastOrdinary(t, r, rec, func() {
+			for range Queue + 5 {
+				r.Metrics().OnFrameSent(nil, 1, 1)
+			}
+		}, func() { close(rec.blockRecv) })
+	})
+}
+
+func securityPastOrdinary(t *testing.T, r *Reporter, rec *recorder, flood, release func()) {
+	t.Helper()
+	flood()
+	if n := r.Dropped(); n != 5 {
+		t.Fatalf("Dropped() = %d, want 5", n)
+	}
+	m := r.Metrics()
+	m.OnDecodeError(nil, errors.New("x"))
+	m.OnDropped(nil, "authentication")
+	m.OnConnect(nil, 1)
+	eventually(t, "the security facts past the blocked ordinary lane", func() bool {
+		_, sec := split(rec.got())
+		return fmt.Sprint(sec) == fmt.Sprint([]string{"decode", "dropped authentication", "connect"})
+	})
+	if n := r.SecurityDropped(); n != 0 {
+		t.Fatalf("SecurityDropped() = %d, want 0", n)
+	}
+	release()
+	r.Stop(time.Now().Add(wait))
+	if n := r.SecurityDropped(); n != 0 {
+		t.Fatalf("SecurityDropped() = %d after Stop, want 0", n)
+	}
+	if n := r.Dropped(); n != 5 {
+		t.Fatalf("Dropped() = %d after Stop, want 5", n)
+	}
+}
+
+// OBS-R03: a flood of security facts with the security consumer blocked
+// keeps memory and goroutines bounded and never makes the caller wait;
+// its drops are counted for the security lane only and announced
+// (security_reports, and a warning on the ordinary lane) once it caught
+// up. The ordinary lane is served meanwhile.
+func TestReporterSecurityFlood(t *testing.T) {
+	rec := &recorder{blockDecode: make(chan struct{}), decodeIn: make(chan struct{}, 1)}
+	r := New("x: ", rec, rec, nil, nil)
+	r.Start()
+	m := r.Metrics()
+	m.OnDecodeError(nil, errors.New("held"))
+	<-rec.decodeIn
+	goroutines := runtime.NumGoroutine()
+	start := time.Now()
+	for range SecurityQueue + 7 {
+		m.OnDropped(nil, "authentication")
+	}
+	if d := time.Since(start); d > wait/2 {
+		t.Fatalf("the flood waited %v", d)
+	}
+	if n := runtime.NumGoroutine(); n > goroutines {
+		t.Fatalf("%d goroutines during the flood, %d before", n, goroutines)
+	}
+	if n := r.SecurityDropped(); n != 7 {
+		t.Fatalf("SecurityDropped() = %d, want 7", n)
+	}
+	r.Logger().Infof("ordinary")
+	eventually(t, "the ordinary lane while the security lane is blocked", func() bool {
+		ord, _ := split(rec.got())
+		return len(ord) == 1 && ord[0] == "I ordinary"
+	})
+	if n := r.Dropped(); n != 0 {
+		t.Fatalf("Dropped() = %d, want 0", n)
+	}
+	close(rec.blockDecode)
+	eventually(t, "the security drops announced", func() bool {
+		got := strings.Join(rec.got(), "\n")
+		return strings.Contains(got, "dropped security_reports") && strings.Contains(got, "W x: 7 security reports to the metrics dropped")
+	})
+	r.Stop(time.Now().Add(wait))
+	if r.Dropped() != 0 || r.SecurityDropped() != 7 {
+		t.Fatalf("Dropped %d, SecurityDropped %d", r.Dropped(), r.SecurityDropped())
+	}
+}
+
+// Stop with both lanes blocked returns at its deadline and abandons one
+// call per lane.
+func TestReporterStopAbandonsBothLanes(t *testing.T) {
+	rec := &recorder{block: make(chan struct{}), entered: make(chan struct{}, 1), blockDecode: make(chan struct{}), decodeIn: make(chan struct{}, 1)}
+	r := New("x: ", rec, rec, nil, nil)
+	r.Start()
+	r.Logger().Debugf("block")
+	r.Metrics().OnDecodeError(nil, errors.New("held"))
+	<-rec.entered
+	<-rec.decodeIn
+	r.Metrics().OnDropped(nil, "queued")
+	start := time.Now()
+	r.Stop(start.Add(50 * time.Millisecond))
+	if d := time.Since(start); d < 50*time.Millisecond || d > wait {
+		t.Fatalf("Stop took %v", d)
+	}
+	if r.Abandoned() != 2 || r.AbandonedTotal() != 2 {
+		t.Fatalf("Abandoned %d, AbandonedTotal %d, want 2", r.Abandoned(), r.AbandonedTotal())
+	}
+	close(rec.block)
+	close(rec.blockDecode)
+	eventually(t, "the abandoned calls to end", func() bool { return r.Abandoned() == 0 })
+	eventually(t, "the queued security report to be dropped", func() bool { return r.SecurityDropped() == 1 })
 }

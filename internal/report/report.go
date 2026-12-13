@@ -2,16 +2,33 @@
 
 // Package report calls the application's knx.Logger and knx.Metrics for
 // a component of the library (a server, a tunnel, a routing link, a
-// client) on a goroutine of its own, the reporter, in the order the
-// component made the calls, so that none of the component's goroutines
-// (readers, timers, supervisors, senders) runs code of the application or
-// waits for it. The reports wait in a queue of Queue; one that finds it
-// full is dropped and counted, and the reporter logs how many at warning
-// level and calls Metrics.OnDropped with the reason "reports" once it has
-// caught up.
+// client) on goroutines of its own, the reporter's lanes, so that none of
+// the component's goroutines (readers, timers, supervisors, senders) runs
+// code of the application or waits for it.
+//
+// A reporter has two lanes, each a bounded queue with a goroutine of its
+// own that makes the calls in the order the component made them:
+//
+//   - the ordinary lane: the log entries and the metrics of ordinary
+//     traffic (OnFrameSent, OnFrameReceived, OnRetransmit);
+//   - the security lane: the metrics that report security-relevant facts
+//     (OnConnect, OnDisconnect, OnDecodeError, OnDropped): peers admitted
+//     and closed, input that breaks framing, and frames refused or lost.
+//
+// Ordinary traffic cannot take the security lane's capacity, and a
+// logger or metrics method that blocks on an ordinary call does not hold
+// back the security lane (policy 1.11, OBS-R03). A report that finds its
+// lane's queue full is dropped and counted for that lane (Dropped,
+// SecurityDropped). Once a lane has caught up it announces its drops:
+// the ordinary lane logs them at warning level and calls
+// Metrics.OnDropped with the reason "reports"; the security lane calls
+// Metrics.OnDropped with the reason "security_reports" and queues the
+// warning on the ordinary lane. The logger is only called on the ordinary
+// lane; the metrics methods are called on both, each lane's in order.
 package report
 
 import (
+	"context"
 	"net"
 	"runtime/debug"
 	"sync"
@@ -22,8 +39,12 @@ import (
 	"github.com/otfabric/go-knx/internal/guard"
 )
 
-// Queue bounds the reports waiting for a reporter.
+// Queue bounds the reports waiting on the ordinary lane of a reporter.
 const Queue = 1024
+
+// SecurityQueue bounds the reports waiting on the security lane of a
+// reporter.
+const SecurityQueue = 256
 
 // StopWait is how long Close of a component waits for the reports and
 // application calls queued before it (Reporter.Stop, guard.Delivery.Stop)
@@ -47,6 +68,17 @@ const (
 	opFlush // calls the idle function
 )
 
+// security reports whether a call goes on the security lane.
+func (o op) security() bool {
+	switch o {
+	case opOnConnect, opOnDisconnect, opOnDecodeError, opOnDropped:
+		return true
+	case opDebugf, opInfof, opWarnf, opErrorf, opOnFrameSent, opOnFrameReceived, opOnRetransmit, opFlush:
+		return false
+	}
+	return false
+}
+
 // entry is a call of the logger or the metrics that the reporter makes.
 type entry struct {
 	op      op
@@ -60,7 +92,7 @@ type entry struct {
 	reason  string
 }
 
-// Reporter calls a logger and metrics on a goroutine of its own. Between
+// Reporter calls a logger and metrics on goroutines of its own. Between
 // Start and Stop the component's calls go through it; before and after,
 // they are made by their callers.
 type Reporter struct {
@@ -70,21 +102,31 @@ type Reporter struct {
 	local  func() net.Addr
 	idle   func()
 
-	mu      sync.RWMutex // running and the sends on q
+	mu      sync.RWMutex // running and the sends on the lanes' queues
 	running bool
-	q       chan entry
-	done    chan struct{}
-	stop    chan struct{} // closed when Stop abandons the reporter
+	ord     *lane
+	sec     *lane // nil when the metrics collect nothing
+}
 
-	dropped atomic.Uint64 // dropped since the last report of them
+// lane is one queue of a reporter and the goroutine that makes its calls.
+type lane struct {
+	r     *Reporter
+	name  string
+	size  int
+	flush func() // announces the drops; runs on the lane
+	q     chan entry
+	done  chan struct{}
+	stop  chan struct{} // closed when Stop abandons the lane
+
+	dropped atomic.Uint64 // dropped since the last announcement
 	total   atomic.Uint64 // dropped in all
 
-	// amu orders the reporter's entering a call of the application with
+	// amu orders the lane's entering a call of the application with
 	// Stop's abandoning it: a call is either abandoned by Stop (counted
 	// in abandonedTotal) or not started.
 	amu            sync.Mutex
 	abandoned      atomic.Bool   // Stop stopped waiting
-	inApp          atomic.Bool   // the reporter is in a call of the application
+	inApp          atomic.Bool   // the lane is in a call of the application
 	abandonedTotal atomic.Uint64 // calls of the application Stop abandoned
 }
 
@@ -92,12 +134,17 @@ type Reporter struct {
 // guarded (guard.Logger, guard.Metrics); prefix starts its own entries
 // ("server: "). local is the address OnDropped
 // reports drops for (nil: none). idle, if not nil, is called on the
-// reporter when its queue is empty and for each Flush.
+// ordinary lane when its queue is empty and for each Flush.
 func New(prefix string, log knx.Logger, met knx.Metrics, local func() net.Addr, idle func()) *Reporter {
 	if local == nil {
 		local = func() net.Addr { return nil }
 	}
-	return &Reporter{prefix: prefix, log: log, met: met, local: local, idle: idle}
+	r := &Reporter{prefix: prefix, log: log, met: met, local: local, idle: idle}
+	r.ord = &lane{r: r, name: "ordinary", size: Queue, flush: r.flushOrdinary}
+	if !guard.IsNop(met) {
+		r.sec = &lane{r: r, name: "security", size: SecurityQueue, flush: r.flushSecurity}
+	}
+	return r
 }
 
 // Logger returns the logger the component calls: one that hands its
@@ -120,42 +167,59 @@ func (r *Reporter) Metrics() knx.Metrics {
 
 func isNopLogger(l knx.Logger) bool { return l == nil || l == knx.NopLogger() }
 
-// Start starts the reporter.
-func (r *Reporter) Start() {
-	r.mu.Lock()
-	r.q, r.done, r.stop, r.running = make(chan entry, Queue), make(chan struct{}), make(chan struct{}), true
-	r.mu.Unlock()
-	go r.run()
+// lanes returns the reporter's lanes.
+func (r *Reporter) lanes() []*lane {
+	if r.sec == nil {
+		return []*lane{r.ord}
+	}
+	return []*lane{r.ord, r.sec}
 }
 
-// Flush has the reporter call the idle function; false when it does not
-// run.
+// Start starts the reporter's lanes.
+func (r *Reporter) Start() {
+	r.mu.Lock()
+	for _, l := range r.lanes() {
+		l.q, l.done, l.stop = make(chan entry, l.size), make(chan struct{}), make(chan struct{})
+	}
+	r.running = true
+	r.mu.Unlock()
+	for _, l := range r.lanes() {
+		go l.run()
+	}
+}
+
+// Flush has the ordinary lane call the idle function; false when the
+// reporter does not run.
 func (r *Reporter) Flush() bool { return r.send(entry{op: opFlush}) }
 
-// send queues x and reports whether the reporter takes it; false when it
-// does not run, and the caller makes the call itself.
+// send queues x on its lane and reports whether the reporter takes it;
+// false when it does not run, and the caller makes the call itself.
 func (r *Reporter) send(x entry) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if !r.running {
 		return false
 	}
+	l := r.ord
+	if x.op.security() && r.sec != nil {
+		l = r.sec
+	}
 	select {
-	case r.q <- x:
+	case l.q <- x:
 	default:
-		// The reporter says how many when it gets to the end of the
-		// queue.
-		r.dropped.Add(1)
-		r.total.Add(1)
+		// The lane says how many when it gets to the end of its queue.
+		l.dropped.Add(1)
+		l.total.Add(1)
 	}
 	return true
 }
 
-// Stop takes no more reports and makes those queued until deadline. Then
-// it stops waiting: a call of the application in progress is abandoned
-// (Abandoned) and the reports still queued are dropped (Dropped), without
-// a call. Stop returns when the reporter ended, or at the deadline with
-// only the abandoned call still running.
+// Stop takes no more reports and makes those queued until deadline, on
+// every lane. Then it stops waiting: a call of the application in
+// progress is abandoned (Abandoned) and the reports still queued are
+// dropped (Dropped, SecurityDropped), without a call. Stop returns when
+// the lanes ended, or at the deadline with only the abandoned calls still
+// running.
 func (r *Reporter) Stop(deadline time.Time) {
 	r.mu.Lock()
 	if !r.running {
@@ -163,70 +227,103 @@ func (r *Reporter) Stop(deadline time.Time) {
 		return
 	}
 	r.running = false
-	close(r.q)
-	r.mu.Unlock()
-	t := time.NewTimer(time.Until(deadline))
-	defer t.Stop()
-	select {
-	case <-r.done:
-	case <-t.C:
+	for _, l := range r.lanes() {
+		close(l.q)
 	}
+	r.mu.Unlock()
+	// One deadline for all lanes: its Done stays closed once it passed,
+	// so a lane waited for after it does not wait again.
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	for _, l := range r.lanes() {
+		select {
+		case <-l.done:
+		case <-ctx.Done():
+		}
+	}
+	for _, l := range r.lanes() {
+		l.abandon()
+	}
+}
+
+// abandon stops waiting for a lane that has not ended.
+func (l *lane) abandon() {
 	select {
-	case <-r.done:
+	case <-l.done:
 		// Ended, also when it ended at the deadline: nothing is abandoned.
 		return
 	default:
 	}
-	r.amu.Lock()
-	r.abandoned.Store(true)
-	if r.inApp.Load() {
-		r.abandonedTotal.Add(1)
+	l.amu.Lock()
+	l.abandoned.Store(true)
+	if l.inApp.Load() {
+		l.abandonedTotal.Add(1)
 	}
-	r.amu.Unlock()
-	close(r.stop)
+	l.amu.Unlock()
+	close(l.stop)
 }
 
-// enter marks the reporter as in a call of the application; false, and
-// nothing marked, once Stop abandoned the reporter.
-func (r *Reporter) enter() bool {
-	r.amu.Lock()
-	defer r.amu.Unlock()
-	if r.abandoned.Load() {
+// enter marks the lane as in a call of the application; false, and
+// nothing marked, once Stop abandoned the lane.
+func (l *lane) enter() bool {
+	l.amu.Lock()
+	defer l.amu.Unlock()
+	if l.abandoned.Load() {
 		return false
 	}
-	r.inApp.Store(true)
+	l.inApp.Store(true)
 	return true
 }
 
 // leave marks the end of the call that enter marked.
-func (r *Reporter) leave() {
-	r.amu.Lock()
-	r.inApp.Store(false)
-	r.amu.Unlock()
+func (l *lane) leave() {
+	l.amu.Lock()
+	l.inApp.Store(false)
+	l.amu.Unlock()
 }
 
-// Dropped returns how many reports were dropped: at a full queue, or
+// Dropped returns how many reports of the ordinary lane (log entries and
+// the metrics of ordinary traffic) were dropped: at a full queue, or
 // queued when Stop stopped waiting.
-func (r *Reporter) Dropped() uint64 { return r.total.Load() }
+func (r *Reporter) Dropped() uint64 { return r.ord.total.Load() }
 
-// Abandoned returns 1 while a call of the application that Stop stopped
-// waiting for still runs, otherwise 0: a gauge.
-func (r *Reporter) Abandoned() int {
-	if r.abandoned.Load() && r.inApp.Load() {
-		return 1
+// SecurityDropped returns how many reports of the security lane
+// (OnConnect, OnDisconnect, OnDecodeError, OnDropped) were dropped: at a
+// full queue, or queued when Stop stopped waiting.
+func (r *Reporter) SecurityDropped() uint64 {
+	if r.sec == nil {
+		return 0
 	}
-	return 0
+	return r.sec.total.Load()
+}
+
+// Abandoned returns how many calls of the application that Stop stopped
+// waiting for still run, at most one per lane: a gauge.
+func (r *Reporter) Abandoned() int {
+	n := 0
+	for _, l := range r.lanes() {
+		if l.abandoned.Load() && l.inApp.Load() {
+			n++
+		}
+	}
+	return n
 }
 
 // AbandonedTotal returns how many calls of the application Stop stopped
-// waiting for, returned or not (0 or 1): it never falls.
-func (r *Reporter) AbandonedTotal() uint64 { return r.abandonedTotal.Load() }
+// waiting for, returned or not (at most one per lane): it never falls.
+func (r *Reporter) AbandonedTotal() uint64 {
+	var n uint64
+	for _, l := range r.lanes() {
+		n += l.abandonedTotal.Load()
+	}
+	return n
+}
 
-// run makes the reports until the queue is closed. A logger or metrics
-// method that ends the goroutine with runtime.Goexit ends this one only:
-// a new goroutine goes on with the queue and logs the exit. A panic of the
-// library itself is not contained.
-func (r *Reporter) run() {
+// run makes the lane's reports until its queue is closed. A logger or
+// metrics method that ends the goroutine with runtime.Goexit ends this
+// one only: a new goroutine goes on with the queue and logs the exit. A
+// panic of the library itself is not contained.
+func (l *lane) run() {
 	returned := false
 	defer func() {
 		if returned {
@@ -235,44 +332,64 @@ func (r *Reporter) run() {
 		if p := recover(); p != nil {
 			panic(p)
 		}
-		r.leave()
+		l.leave()
 		fail := &guard.Failure{Name: "knx.Logger or knx.Metrics on a reporter", Value: guard.ErrGoexit, Stack: debug.Stack()}
 		go func() {
 			// A logger that fails here has nowhere else to report to.
-			_, _ = guard.RunUntil("knx.Logger", r.stop, nil, func() { guard.Report(r.log, fail) })
-			r.run()
+			_, _ = guard.RunUntil("knx.Logger", l.stop, nil, func() { guard.Report(l.r.log, fail) })
+			l.run()
 		}()
 	}()
-	for x := range r.q {
-		if !r.enter() {
-			r.total.Add(1)
+	for x := range l.q {
+		if !l.enter() {
+			l.total.Add(1)
 			continue
 		}
-		r.make(x)
-		r.leave()
-		if len(r.q) == 0 {
-			r.flush()
+		l.r.make(x)
+		l.leave()
+		if len(l.q) == 0 {
+			l.catchUp()
 		}
 	}
-	r.flush()
+	l.catchUp()
 	returned = true
-	close(r.done)
+	close(l.done)
 }
 
-// flush reports the reports dropped since it last did, then calls idle;
-// inApp is set while it calls the application. Once Stop abandoned the
-// reporter it does nothing.
-func (r *Reporter) flush() {
-	if !r.enter() {
+// catchUp runs the lane's flush; inApp is set while it calls the
+// application. Once Stop abandoned the lane it does nothing.
+func (l *lane) catchUp() {
+	if !l.enter() {
 		return
 	}
-	defer r.leave()
-	if n := r.dropped.Swap(0); n > 0 {
+	defer l.leave()
+	l.flush()
+}
+
+// flushOrdinary reports the ordinary lane's drops since it last did, then
+// calls idle. It runs on the ordinary lane.
+func (r *Reporter) flushOrdinary() {
+	if n := r.ord.dropped.Swap(0); n > 0 {
 		r.log.Warnf(r.prefix+"%d reports to the logger, metrics or event hook dropped: they did not keep up", n)
 		r.met.OnDropped(r.local(), "reports")
 	}
 	if r.idle != nil {
 		r.idle()
+	}
+}
+
+// flushSecurity reports the security lane's drops since it last did: to
+// the metrics on the security lane, and to the logger through the
+// ordinary lane, which is the only one that calls the logger. It runs on
+// the security lane.
+func (r *Reporter) flushSecurity() {
+	n := r.sec.dropped.Swap(0)
+	if n == 0 {
+		return
+	}
+	r.met.OnDropped(r.local(), "security_reports")
+	if !isNopLogger(r.log) {
+		r.send(entry{op: opWarnf, format: r.prefix + "%d security reports to the metrics dropped: they did not keep up", args: []any{n}})
 	}
 }
 

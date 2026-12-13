@@ -246,10 +246,17 @@ WithTTL sets the multicast TTL (default 16).
 
 ```go
 type Stats struct {
-	// ReportsDropped counts the calls of the logger and the metrics that
+	// ReportsDropped counts the log entries and the metrics calls of
+	// ordinary traffic (OnFrameSent, OnFrameReceived, OnRetransmit) that
 	// were dropped: the reporter's queue of 1024 was full, or Close
 	// stopped waiting for them.
 	ReportsDropped uint64
+	// SecurityReportsDropped counts the metrics calls that report
+	// security-relevant facts (OnConnect, OnDisconnect, OnDecodeError,
+	// OnDropped) and were dropped: their own queue of 256, apart from the
+	// one of ReportsDropped, was full, or Close stopped waiting for them.
+	// Ordinary log entries and metrics never take their place.
+	SecurityReportsDropped uint64
 	// Abandoned counts the calls of the logger or the metrics that Close
 	// stopped waiting for and that have not returned yet.
 	Abandoned int

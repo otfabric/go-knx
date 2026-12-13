@@ -23,7 +23,8 @@ while the application's code runs. Where each callback runs:
 
 | Callback | Runs on | Queue, when full | Close |
 |---|---|---|---|
-| `knx.Logger`, `knx.Metrics` of a `tunnel.Conn`, `routing.Conn`, `client.Client` (logger) or `server.Server` | the type's reporter: one goroutine, the calls in order | 1024; dropped, counted (`Stats().ReportsDropped`), a warning and `OnDropped` `reports` once it caught up | waits for the calls made before it |
+| `knx.Logger` and the ordinary `knx.Metrics` calls (`OnFrameSent`, `OnFrameReceived`, `OnRetransmit`) of a `tunnel.Conn`, `routing.Conn`, `client.Client` (logger) or `server.Server` | the ordinary lane of the type's reporter: one goroutine, the calls in order | 1024; dropped, counted (`Stats().ReportsDropped`), a warning and `OnDropped` `reports` once it caught up | waits for the calls made before it |
+| The security `knx.Metrics` calls (`OnConnect`, `OnDisconnect`, `OnDecodeError`, `OnDropped`) of a `tunnel.Conn`, `routing.Conn` or `server.Server` | the security lane of the type's reporter: one goroutine of its own, the calls in order | 256 of its own: log entries and ordinary metrics never take their place, and a logger or ordinary metric that blocks does not hold them back; dropped, counted (`Stats().SecurityReportsDropped`), `OnDropped` `security_reports` and a warning on the ordinary lane once it caught up | waits for the calls made before it |
 | `server.WithEvents` | a goroutine of the server's own, the events in order | 1024 of its own: log entries and metrics never take an event's place; dropped, counted (`Stats().EventsDropped`), and the next event says how many were lost (`Event.LostBefore`) | waits for the events established before it |
 | `client.Client.OnTelegram` | a goroutine of the client's own, the telegrams in order | 256 (`client.OnTelegramQueue`), one entry per callback; dropped, counted (`Stats().TelegramsDropped`), and the callback's next telegram says how many it missed (`Telegram.LostBefore`) | waits for the telegrams read before it |
 | `tunnel.WithStateHandler` | a goroutine of the Conn's own, the changes in order | 16; dropped, counted (`Stats().StatesDropped`); `Conn.State` has the current state | waits for the changes before it, `StateClosed` included |
@@ -137,6 +138,28 @@ schema or exporter.
 A refusal of the `TelegramAuthorizer` is a fact of the server's virtual
 network. It says nothing of a physical bus: go-knx has none.
 
+## Security-event capacity
+
+Ordinary observations never take the capacity of security-relevant
+facts, and an application consumer that blocks on the first does not
+hold back the second (otfabric/engineering policy 1.11, OBS-R03). The
+library keeps them apart with separate queues, each bounded, with a
+goroutine and a loss counter of its own:
+
+| Facts | Queue | Lost, counted in |
+|---|---|---|
+| Log entries; `OnFrameSent`, `OnFrameReceived`, `OnRetransmit` | the reporter's ordinary lane, 1024 | `Stats().ReportsDropped`, `OnDropped` `reports` |
+| `OnConnect`, `OnDisconnect`, `OnDecodeError`, `OnDropped` (peers admitted and closed, framing violations, frames refused, limits reached) | the reporter's security lane, 256 | `Stats().SecurityReportsDropped`, `OnDropped` `security_reports` |
+| The server's events (`server.WithEvents`) | the event queue, 1024 | `Stats().EventsDropped`, `Event.LostBefore` |
+
+Every queue drops at a full queue rather than wait: no reader, timer or
+sender of the library waits for one, whatever the application's code
+does. A flood fills its queue only; memory and goroutines stay bounded
+by the table above. `Close` waits for each queue at most
+`report.StopWait` and counts what it abandons (`Stats().Abandoned`,
+`Stats().AbandonedTotal`) and what it drops. The tests are listed in
+[TESTING.md](TESTING.md).
+
 ## Drop reasons
 
 The `reason` of `OnDropped` is one of these constant strings
@@ -152,7 +175,8 @@ The `reason` of `OnDropped` is one of these constant strings
 | `routing_rate` | server | the routing send queue is full: the rate or a ROUTING_BUSY holds it |
 | `telegram_decisions` | server | a tunnelling client's telegram over UDP that its connection's lane could not take: 4 wait for the one decided, or the 16 lanes run and its source has its share (a negative L_Data.con) |
 | `routing_decisions` | server | a routing indication that its sender's lane could not take, as above; discarded, and logged at warning level at most once a second with the count |
-| `reports` | server, tunnel, routing | calls to the logger or metrics dropped because the reporter's queue was full; `remote` is the server's address (server), the server's (tunnel) or the multicast group (routing) |
+| `security_reports` | server, tunnel, routing | security metrics calls (`OnConnect`, `OnDisconnect`, `OnDecodeError`, `OnDropped`) dropped because the reporter's security queue was full; `remote` as for `reports` |
+| `reports` | server, tunnel, routing | log entries or ordinary metrics calls dropped because the reporter's ordinary queue was full; `remote` is the server's address (server), the server's (tunnel) or the multicast group (routing) |
 | `repetitions` | server | a repetition of an unacknowledged answer of the server's device that the server's own lane could not take |
 | `source_address` | server | a secure tunnel's telegram with another source than the tunnel's address |
 | `session_replaced` | server | a secure session or TCP connection that had not authenticated, replaced when all were taken |

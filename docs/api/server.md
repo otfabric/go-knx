@@ -765,10 +765,17 @@ Transmit sets a device's group object to v and, if the object has the C and T fl
 
 ```go
 type Stats struct {
-	// ReportsDropped counts the calls of the logger and the metrics that
-	// were dropped: the reporter's queue was full, or Close stopped
-	// waiting for them.
+	// ReportsDropped counts the log entries and the metrics calls of
+	// ordinary traffic (OnFrameSent, OnFrameReceived, OnRetransmit) that
+	// were dropped: the reporter's queue of 1024 was full, or Close
+	// stopped waiting for them.
 	ReportsDropped uint64
+	// SecurityReportsDropped counts the metrics calls that report
+	// security-relevant facts (OnConnect, OnDisconnect, OnDecodeError,
+	// OnDropped) and were dropped: their own queue of 256, apart from the
+	// one of ReportsDropped, was full, or Close stopped waiting for them.
+	// Ordinary log entries and metrics never take their place.
+	SecurityReportsDropped uint64
 	// EventsDropped counts the events that were not delivered to the
 	// event hook: its queue was full, or Close stopped waiting for them.
 	// A loss at a full queue is also announced by the next event

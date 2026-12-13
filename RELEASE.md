@@ -5,6 +5,65 @@ it computes the version, tags it and publishes this file's section of
 that version as the release notes. Add the section, headed exactly
 `## vX.Y.Z` and closed by a line `---`, before running it.
 
+## v0.22.0
+
+**Date:** 2026-12-13
+**Previous release:** v0.21.0
+
+## Summary
+
+The metrics calls that report security-relevant facts get a queue of
+their own, so a flood of ordinary traffic or a logger or metric that
+blocks never takes their place or holds them back. go-knx now follows
+otfabric/engineering policy 1.11 (OBS-R03, security-event capacity). No
+dependency changes.
+
+## Changes
+
+### Changed
+
+- **The reporter of a `tunnel.Conn`, `routing.Conn` and
+  `server.Server` has two lanes.** The log entries and the metrics of
+  ordinary traffic (`OnFrameSent`, `OnFrameReceived`, `OnRetransmit`)
+  keep the queue of 1024. `OnConnect`, `OnDisconnect`, `OnDecodeError`
+  and `OnDropped` now run on a goroutine of their own behind a queue of
+  256. Each lane keeps its calls in order; the two are no longer ordered
+  with each other. Before, both shared one queue: a blocked logger or a
+  flood of frame metrics could drop or delay a connection, a decode error
+  or a refusal. Without metrics (`knx.NopMetrics`) there is no second
+  goroutine. `client.Client` reports to a logger only and is unchanged.
+
+### Added
+
+- **`Stats().SecurityReportsDropped`** on `server.Server`, `tunnel.Conn`
+  and `routing.Conn`: the security metrics calls dropped at a full
+  queue or by `Close`. `ReportsDropped` now counts the ordinary lane
+  only.
+- **Drop reason `security_reports`**: `OnDropped` reports the security
+  lane's drops once it caught up, and a warning is logged.
+
+### Documentation
+
+- OBSERVABILITY.md: a section on security-event capacity; the callback
+  table and the drop reasons name both lanes. ARCHITECTURE.md and
+  TESTING.md follow.
+- `.otfabric/policy.yaml` and AGENTS.md: policy 1.11 (was 1.7); the
+  docs workflow runs the checker v1.11.2.
+
+### Tests
+
+- `internal/report`: security facts are delivered past a blocked logger
+  and past a blocked ordinary metric with the ordinary queue
+  overflowing, and only the ordinary counter moves; a flood of security
+  facts with the security consumer blocked never waits and adds no
+  goroutine, counts its drops for the security lane only and announces
+  them; `Close` with both lanes blocked abandons one call per lane.
+- `server`: `TestSecurityMetricsApartFromOrdinary`, a tunnel's
+  connection reported to `OnConnect` while `OnFrameReceived` blocks and
+  the ordinary queue overflows.
+
+---
+
 ## v0.21.0
 
 **Date:** 2026-12-09
