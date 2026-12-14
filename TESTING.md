@@ -39,7 +39,8 @@ loopback cannot provoke.
 ## Extended tier
 
 `.github/workflows/extended.yml` runs every night: every fuzz target for five
-minutes, `make captures-extended` (every recorded TP1 frame against the
+minutes, on a runner per package with fuzz targets (`make fuzz-packages`
+lists them; `make fuzz FUZZ_PKGS=./knxnetip` runs one), `make captures-extended` (every recorded TP1 frame against the
 dataset authors' CSV exports, downloaded and checked against their SHA256),
 the whole suite on a 32-bit architecture (`GOARCH=386 go test -count=1 ./...`,
 without the race detector, which 386 does not have) and the whole suite five

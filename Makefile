@@ -4,7 +4,7 @@
 
 .DEFAULT_GOAL := help
 
-.PHONY: help all build examples fmt fmt-check lint lint-ci vet vuln test test-multicast coverage coverage-check cover bench fuzz check clean coverpkg-check cross e2e interop interop-images interop-matrix docs-check captures-verify captures-fetch captures-extended captures-generate generate generate-check masterdata-fetch masterdata-update masterdata-check
+.PHONY: help all build examples fmt fmt-check lint lint-ci vet vuln test test-multicast coverage coverage-check cover bench fuzz fuzz-packages check clean coverpkg-check cross e2e interop interop-images interop-matrix docs-check captures-verify captures-fetch captures-extended captures-generate generate generate-check masterdata-fetch masterdata-update masterdata-check
 
 help: ## This help
 	@awk 'BEGIN {FS = ":.*?## "} /^[a-zA-Z0-9_-]+:.*?## / {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -99,13 +99,20 @@ bench: ## Run the benchmarks
 	@go test -count=1 -run='^$$' -bench=. -benchmem $(TEST_PKGS)
 
 FUZZTIME ?= 30s
-fuzz: ## Run every fuzz target for FUZZTIME (default 30s)
-	@for pkg in $(TEST_PKGS); do \
+# FUZZ_PKGS narrows fuzz to some packages (the nightly job runs one each).
+FUZZ_PKGS ?= $(TEST_PKGS)
+fuzz: ## Run every fuzz target of FUZZ_PKGS (default all) for FUZZTIME (default 30s)
+	@for pkg in $(FUZZ_PKGS); do \
 		for f in $$(go test -list '^Fuzz' $$pkg | grep '^Fuzz'); do \
 			echo "fuzz $$pkg $$f"; \
 			go test -run='^$$' -fuzz="^$$f$$" -fuzztime=$(FUZZTIME) $$pkg || exit 1; \
 		done; \
 	done
+
+fuzz-packages: ## Print the packages with fuzz targets as a JSON array (the nightly job's matrix)
+	@for pkg in $(TEST_PKGS); do \
+		go test -list '^Fuzz' $$pkg | grep -q '^Fuzz' && echo "$$pkg"; \
+	done | sed 's|^github.com/otfabric/go-knx|.|' | awk 'BEGIN { printf "[" } { printf "%s\"%s\"", (NR > 1 ? "," : ""), $$0 } END { print "]" }'
 
 coverpkg-check: ## Fail when CI's coverpkg (.github/workflows/ci.yml) is not COVER_PKGS
 	@grep -qF -- "$(COVER_PKGS)" .github/workflows/ci.yml || { echo "coverpkg in .github/workflows/ci.yml must be: $(COVER_PKGS)"; exit 1; }
