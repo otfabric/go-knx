@@ -16,10 +16,37 @@ env:
   GOWORK: "off"
 
 jobs:
-  fuzz:
-    name: Fuzz (5 minutes per target)
+  fuzz-packages:
+    name: Fuzz targets
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 10
+    outputs:
+      packages: ${{ steps.list.outputs.packages }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27"
+      - id: list
+        run: |
+          packages=$(make fuzz-packages)
+          echo "$packages"
+          [ "$packages" != "[]" ] || { echo "::error::no fuzz targets found"; exit 1; }
+          echo "packages=$packages" >> "$GITHUB_OUTPUT"
+
+  # One runner per package with fuzz targets: the fuzzing workers of one
+  # target take every CPU and their memory grows over the run, and all the
+  # targets one after another took 86 of the job's 90 minutes; a runner
+  # starved by them lost its connection (2026-12-13).
+  fuzz:
+    name: Fuzz ${{ matrix.package }} (5 minutes per target)
+    needs: fuzz-packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        package: ${{ fromJSON(needs.fuzz-packages.outputs.packages) }}
     steps:
       - uses: actions/checkout@v7
       # Go 1.26 up to 1.26.11 can report "context deadline exceeded" as a
@@ -29,12 +56,18 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: "1.27"
-      - run: make fuzz FUZZTIME=5m
+      - run: make fuzz FUZZTIME=5m FUZZ_PKGS=${{ matrix.package }}
+      - name: Name the crashers' artifact
+        if: failure()
+        id: artifact
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: echo "name=fuzz-crashers-$(echo "$PACKAGE" | tr -c 'a-zA-Z0-9\n' '-' | sed 's/^-*//')" >> "$GITHUB_OUTPUT"
       - name: Upload crashers
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: fuzz-crashers
+          name: ${{ steps.artifact.outputs.name }}
           path: "**/testdata/fuzz/"
           retention-days: 30
           if-no-files-found: ignore
