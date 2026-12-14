@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/otfabric/go-knx"
 	"github.com/otfabric/go-knx/apdu"
@@ -200,10 +201,17 @@ func TestCaptureGroupTelegrams(t *testing.T) {
 			link.in <- ld
 		}
 	}()
+	// The replay of every telegram of the capture takes over 10 s (the
+	// deadline of ctx) under -race with atomic coverage on a slower host.
+	replay, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
 	select {
 	case <-all:
-	case <-ctx(t).Done():
-		t.Fatalf("%d of %d telegrams", len(got), len(frames))
+	case <-replay.Done():
+		mu.Lock()
+		n := len(got)
+		mu.Unlock()
+		t.Fatalf("%d of %d telegrams", n, len(frames))
 	}
 	mu.Lock()
 	defer mu.Unlock()

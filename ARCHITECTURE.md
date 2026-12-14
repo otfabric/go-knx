@@ -103,8 +103,14 @@ further error up to 1 s, 5 ms again after a success (`internal/backoff`).
 None of these goroutines (readers, heartbeat and supervisor, send turn,
 janitor, timers) runs the application's code or waits for it. The
 logger and the metrics of a tunnel, a routing link, a client and a server
-run on the type's reporter (`internal/report`): one goroutine, a queue of
-1024, the calls in order, drops counted. `client.Client.OnTelegram`,
+run on the type's reporter (`internal/report`), in two lanes, each a
+goroutine with a bounded queue, the calls in order, drops counted per
+lane: the ordinary lane (1024) takes the log entries and the metrics of
+ordinary traffic (`OnFrameSent`, `OnFrameReceived`, `OnRetransmit`); the
+security lane (256) takes the metrics of security-relevant facts
+(`OnConnect`, `OnDisconnect`, `OnDecodeError`, `OnDropped`), so that a
+flood of ordinary traffic or a blocked logger never takes their place
+(policy 1.11, OBS-R03). Without metrics there is no security lane. `client.Client.OnTelegram`,
 `tunnel.WithStateHandler` and the server's event hook run on a goroutine
 of the type's own behind a bounded queue (`guard.Delivery`) that drops,
 counts and announces the gap to the next call. `server.Server.Subscribe`,

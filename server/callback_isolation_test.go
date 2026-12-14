@@ -17,6 +17,7 @@ import (
 	"github.com/otfabric/go-knx/cemi"
 	"github.com/otfabric/go-knx/device"
 	"github.com/otfabric/go-knx/internal/fakeknx"
+	"github.com/otfabric/go-knx/internal/leak"
 	"github.com/otfabric/go-knx/internal/report"
 	"github.com/otfabric/go-knx/knxnetip"
 	"github.com/otfabric/go-knx/server"
@@ -526,4 +527,71 @@ func settled(abandoned func() int) int {
 		n = abandoned()
 	}
 	return n
+}
+
+// recvMetrics blocks OnFrameReceived, an ordinary metric, while armed,
+// and counts OnConnect, a security one.
+type recvMetrics struct {
+	knx.NopMetrics
+	armed    atomic.Bool
+	entered  chan struct{}
+	release  chan struct{}
+	connects atomic.Int32
+}
+
+func (m *recvMetrics) OnFrameReceived(net.Addr, uint16, int) {
+	if !m.armed.Load() {
+		return
+	}
+	select {
+	case m.entered <- struct{}{}:
+	default:
+	}
+	<-m.release
+}
+
+func (m *recvMetrics) OnConnect(net.Addr, uint8) { m.connects.Add(1) }
+
+// OBS-R03: the metrics of ordinary traffic do not take the capacity of
+// those of security-relevant facts. With OnFrameReceived blocked and
+// the ordinary queue overflowing, a tunnel's connection is still reported
+// to OnConnect, and only ReportsDropped moves.
+func TestSecurityMetricsApartFromOrdinary(t *testing.T) {
+	leak.Check(t)
+	m := &recvMetrics{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	s, _ := start(t, server.WithMetrics(m))
+	released := false
+	t.Cleanup(func() {
+		if !released {
+			close(m.release)
+		}
+	})
+	p := fakeknx.Listen(t)
+	m.armed.Store(true)
+	p.Send(addrOf(s), &knxnetip.DescriptionRequest{Control: p.HPAI()})
+	fakeknx.Expect[*knxnetip.DescriptionResponse](p, wait)
+	recv(t, m.entered, "OnFrameReceived")
+	// Each description request queues an OnFrameReceived and an
+	// OnFrameSent behind the blocked one; the answer says it was read.
+	for i := 0; s.Stats().ReportsDropped == 0; i++ {
+		if i == report.Queue {
+			t.Fatalf("no ordinary report dropped after %d requests", i)
+		}
+		p.Send(addrOf(s), &knxnetip.DescriptionRequest{Control: p.HPAI()})
+		fakeknx.Expect[*knxnetip.DescriptionResponse](p, wait)
+	}
+	dialTunnel(t, s)
+	deadline := time.Now().Add(wait)
+	for m.connects.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("OnConnect waited behind the blocked ordinary metrics")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if st := s.Stats(); st.SecurityReportsDropped != 0 || st.ReportsDropped == 0 {
+		t.Fatalf("stats %+v", st)
+	}
+	m.armed.Store(false)
+	close(m.release)
+	released = true
 }
