@@ -14,6 +14,8 @@ KNXnet/IP server with virtual devices. Pure Go, no cgo, no dependencies;
 it runs on embedded Linux (ARM, ARM64) as well as servers, macOS and
 Windows.
 
+New to KNX? Start with [PROTOCOL.md](PROTOCOL.md).
+
 go-knx is part of [OT Fabric](https://otfabric.io). Its command-line tool
 is [knxctl](https://github.com/otfabric/knxctl); its interoperability
 tests against independent stacks live in
